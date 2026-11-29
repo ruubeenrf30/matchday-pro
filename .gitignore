@@ -1,6 +1,9 @@
 node_modules/
 dist/
 .env
-server/data/*.db
+server/data/
+client/*.tsbuildinfo
+client/vite.config.js
+client/vite.config.d.ts
 *.log
 node_modules
