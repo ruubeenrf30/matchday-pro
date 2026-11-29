@@ -3,8 +3,87 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { font-family: 'DM Sans', sans-serif; color: #111827; background: #f4f5f7; }
+:root { font-family: 'DM Sans', sans-serif; color: #e5e7eb; background: #090b0f; color-scheme: dark; }
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+body { margin: 0; min-width: 320px; min-height: 100vh; background: #090b0f; }
 button, input, select { font: inherit; }
 .display { font-family: 'Manrope', sans-serif; }
+
+.card {
+  border: 1px solid rgba(255,255,255,.07);
+  border-radius: 16px;
+  background: linear-gradient(145deg, rgba(255,255,255,.035), rgba(255,255,255,.018));
+  box-shadow: 0 12px 40px rgba(0,0,0,.08);
+}
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 11px;
+  background: #dfff73;
+  padding: 10px 14px;
+  color: #10130b;
+  font-size: 13px;
+  font-weight: 800;
+  transition: transform .15s, filter .15s;
+}
+.btn-primary:hover { filter: brightness(1.04); transform: translateY(-1px); }
+.btn-primary:disabled { cursor: not-allowed; opacity: .45; transform: none; }
+.status-dot {
+  border-radius: 999px;
+  border: 1px solid rgba(223,255,115,.12);
+  background: rgba(223,255,115,.07);
+  padding: 5px 9px;
+  color: #dfff73;
+  font-size: 9px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  white-space: nowrap;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 700;
+}
+.field input, .field select {
+  width: 100%;
+  border: 1px solid rgba(255,255,255,.08);
+  border-radius: 10px;
+  background: rgba(0,0,0,.18);
+  padding: 11px 12px;
+  color: #f8fafc;
+  outline: none;
+}
+.field input:focus, .field select:focus { border-color: rgba(223,255,115,.5); }
+.td { padding: 12px 8px; text-align: center; color: #94a3b8; }
+.score-input {
+  width: 58px;
+  height: 58px;
+  border: 1px solid rgba(255,255,255,.09);
+  border-radius: 12px;
+  background: #090b0f;
+  text-align: center;
+  color: #dfff73;
+  font-size: 22px;
+  font-weight: 800;
+  outline: none;
+}
+.stat-input {
+  display: block;
+  width: 48px;
+  margin-top: 3px;
+  border: 1px solid rgba(255,255,255,.07);
+  border-radius: 7px;
+  background: rgba(0,0,0,.2);
+  padding: 5px 3px;
+  text-align: center;
+  color: white;
+  font-size: 12px;
+}
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(148,163,184,.16); border-radius: 999px; }

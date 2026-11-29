@@ -220,6 +220,187 @@ app.post('/api/match-stats', validate(statSchema), (req, res) => {
   res.status(201).json(db.prepare('SELECT * FROM match_stats WHERE match_id=? AND player_id=?').get(req.body.match_id, req.body.player_id))
 })
 
+const generateFixturesSchema = z.object({
+  event_id: z.number().int().positive(),
+})
+
+app.post('/api/events/:id/generate-fixtures', validate(generateFixturesSchema), (req, res) => {
+  const eventId = Number(req.params.id)
+  const event = db.prepare('SELECT * FROM events WHERE id=?').get(eventId) as { id: number; format: string } | undefined
+  if (!event) return res.status(404).json({ error: 'Evento no encontrado' })
+  const teams = db.prepare('SELECT id,name FROM teams WHERE event_id=? ORDER BY id').all(eventId) as Array<{ id: number; name: string }>
+  if (teams.length < 2) return res.status(400).json({ error: 'Se necesitan al menos dos equipos' })
+
+  const fixtureIds: number[] = []
+  const insert = db.prepare(`
+    INSERT INTO matches (event_id,round_name,home_team_id,away_team_id,status)
+    VALUES (?,?,?,?,?)
+  `)
+  if (event.format === 'LIGA') {
+    db.prepare('DELETE FROM matches WHERE event_id=?').run(eventId)
+    const list = [...teams]
+    if (list.length % 2) list.push({ id: -1, name: 'DESCANSO' })
+    for (let round = 0; round < list.length - 1; round++) {
+      for (let i = 0; i < list.length / 2; i++) {
+        const home = list[i]
+        const away = list[list.length - 1 - i]
+        if (home.id !== -1 && away.id !== -1) {
+          const result = insert.run(eventId, `Jornada ${round + 1}`, round % 2 ? away.id : home.id, round % 2 ? home.id : away.id, 'PROGRAMADO')
+          fixtureIds.push(Number(result.lastInsertRowid))
+        }
+      }
+      list.splice(1, 0, list.pop()!)
+    }
+  } else if (event.format === 'AMERICANO_PADEL') {
+    db.prepare("DELETE FROM matches WHERE event_id=? AND status='PROGRAMADO'").run(eventId)
+    for (let i = 0; i < teams.length - 1; i += 2) {
+      if (teams[i + 1]) {
+        const result = insert.run(eventId, `Ronda ${Math.floor(i / 2) + 1}`, teams[i].id, teams[i + 1].id, 'PROGRAMADO')
+        fixtureIds.push(Number(result.lastInsertRowid))
+      }
+    }
+  } else {
+    db.prepare("DELETE FROM matches WHERE event_id=? AND status='PROGRAMADO'").run(eventId)
+    for (let i = 0; i < teams.length; i += 2) {
+      if (teams[i + 1]) {
+        const roundName = teams.length <= 4 ? 'Semifinal' : 'Cuartos'
+        const result = insert.run(eventId, roundName, teams[i].id, teams[i + 1].id, 'PROGRAMADO')
+        fixtureIds.push(Number(result.lastInsertRowid))
+      }
+    }
+  }
+  res.json(db.prepare(`
+    SELECT m.*, h.name AS home_name, a.name AS away_name
+    FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
+    LEFT JOIN teams a ON a.id=m.away_team_id WHERE m.id IN (${fixtureIds.map(() => '?').join(',')})
+  `).all(...fixtureIds))
+})
+
+app.get('/api/events/:id/standings', (req, res) => {
+  const eventId = Number(req.params.id)
+  const event = db.prepare('SELECT sport FROM events WHERE id=?').get(eventId) as { sport: string } | undefined
+  if (!event) return res.status(404).json({ error: 'Evento no encontrado' })
+  const teams = db.prepare('SELECT id,name FROM teams WHERE event_id=?').all(eventId) as Array<{ id: number; name: string }>
+  const table = teams.map(team => ({ team_id: team.id, name: team.name, pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, dif: 0, puntos: 0 }))
+  const matches = db.prepare("SELECT * FROM matches WHERE event_id=? AND status='FINALIZADO'").all(eventId) as Array<{
+    home_team_id: number; away_team_id: number; home_score: number; away_score: number
+  }>
+  for (const match of matches) {
+    const home = table.find(row => row.team_id === match.home_team_id)
+    const away = table.find(row => row.team_id === match.away_team_id)
+    if (!home || !away) continue
+    home.pj++; away.pj++
+    home.gf += match.home_score; home.gc += match.away_score
+    away.gf += match.away_score; away.gc += match.home_score
+    if (match.home_score > match.away_score) {
+      home.pg++; away.pp++; home.puntos += 3
+    } else if (match.home_score < match.away_score) {
+      away.pg++; home.pp++; away.puntos += 3
+    } else {
+      home.pe++; away.pe++; home.puntos++; away.puntos++
+    }
+  }
+  for (const row of table) row.dif = row.gf - row.gc
+  table.sort((a, b) => b.puntos - a.puntos || b.dif - a.dif || b.gf - a.gf || a.name.localeCompare(b.name))
+  res.json(table)
+})
+
+const matchResultSchema = z.object({
+  home_score: z.number().int().min(0),
+  away_score: z.number().int().min(0),
+  sport_score: z.string().trim().max(200).optional().nullable(),
+  mvp_player_id: z.number().int().positive().nullable().optional(),
+  stats: z.array(z.object({
+    player_id: z.number().int().positive(),
+    goals: z.number().int().min(0).default(0),
+    assists: z.number().int().min(0).default(0),
+    yellow_cards: z.number().int().min(0).max(2).default(0),
+    red_cards: z.number().int().min(0).max(1).default(0),
+    points_won: z.number().int().min(0).default(0),
+  })).default([]),
+})
+
+app.post('/api/matches/:id/result', validate(matchResultSchema), (req, res) => {
+  const matchId = Number(req.params.id)
+  const match = db.prepare('SELECT * FROM matches WHERE id=?').get(matchId) as {
+    id: number; home_team_id: number | null; away_team_id: number | null
+  } | undefined
+  if (!match) return res.status(404).json({ error: 'Partido no encontrado' })
+
+  const save = db.transaction(() => {
+    db.prepare(`
+      UPDATE matches SET home_score=@home_score,away_score=@away_score,sport_score=@sport_score,
+      status='FINALIZADO',mvp_player_id=@mvp_player_id,played_at=datetime('now') WHERE id=@id
+    `).run({ ...req.body, sport_score: req.body.sport_score ?? null, mvp_player_id: req.body.mvp_player_id ?? null, id: matchId })
+
+    const upsert = db.prepare(`
+      INSERT INTO match_stats (match_id,player_id,goals,assists,yellow_cards,red_cards,points_won)
+      VALUES (@match_id,@player_id,@goals,@assists,@yellow_cards,@red_cards,@points_won)
+      ON CONFLICT(match_id,player_id) DO UPDATE SET goals=@goals,assists=@assists,
+      yellow_cards=@yellow_cards,red_cards=@red_cards,points_won=@points_won
+    `)
+    for (const stat of req.body.stats) {
+      upsert.run({ match_id: matchId, ...stat })
+    }
+
+    const adjustElo = db.prepare('UPDATE players SET elo=MAX(1,MIN(100,elo+?)) WHERE id=?')
+    const homePlayers = db.prepare(`
+      SELECT tm.player_id FROM team_members tm WHERE tm.team_id=?
+    `).all(match.home_team_id) as Array<{ player_id: number }>
+    const awayPlayers = db.prepare(`
+      SELECT tm.player_id FROM team_members tm WHERE tm.team_id=?
+    `).all(match.away_team_id) as Array<{ player_id: number }>
+    const homeDelta = req.body.home_score > req.body.away_score ? 3 : req.body.home_score < req.body.away_score ? -2 : 1
+    const awayDelta = req.body.away_score > req.body.home_score ? 3 : req.body.away_score < req.body.home_score ? -2 : 1
+    for (const player of homePlayers) adjustElo.run(homeDelta, player.player_id)
+    for (const player of awayPlayers) adjustElo.run(awayDelta, player.player_id)
+    if (req.body.mvp_player_id) adjustElo.run(5, req.body.mvp_player_id)
+  })
+  save()
+  const matchEvent = db.prepare('SELECT event_id FROM matches WHERE id=?').get(matchId) as { event_id: number | null } | undefined
+  if (matchEvent?.event_id) {
+    const event = db.prepare('SELECT format FROM events WHERE id=?').get(matchEvent.event_id) as { format: string } | undefined
+    if (event?.format === 'ELIMINATORIA') {
+      const finishedMatch = db.prepare('SELECT * FROM matches WHERE id=?').get(matchId) as {
+        round_name: string; home_team_id: number; away_team_id: number; home_score: number; away_score: number
+      }
+      const winner = finishedMatch.home_score > finishedMatch.away_score
+        ? finishedMatch.home_team_id : finishedMatch.away_team_id
+      const nextRound = finishedMatch.round_name === 'Cuartos' ? 'Semifinal' : finishedMatch.round_name === 'Semifinal' ? 'Final' : null
+      if (nextRound) {
+        const semis = db.prepare("SELECT * FROM matches WHERE event_id=? AND round_name=? AND status='PROGRAMADO' ORDER BY id")
+          .all(matchEvent.event_id, nextRound) as Array<{ id: number; home_team_id: number | null; away_team_id: number | null }>
+        let next = semis.find(row => row.home_team_id === null || row.away_team_id === null)
+        if (finishedMatch.round_name === 'Cuartos') {
+          if (!next) {
+            db.prepare("INSERT INTO matches (event_id,round_name,home_team_id,away_team_id,status) VALUES (?,?,?,?,?)")
+              .run(matchEvent.event_id, 'Semifinal', winner, null, 'PROGRAMADO')
+          } else if (!next.home_team_id) {
+            db.prepare('UPDATE matches SET home_team_id=? WHERE id=?').run(winner, next.id)
+          } else if (!next.away_team_id) {
+            db.prepare('UPDATE matches SET away_team_id=? WHERE id=?').run(winner, next.id)
+          }
+        } else if (finishedMatch.round_name === 'Semifinal') {
+          const finals = db.prepare("SELECT id,home_team_id,away_team_id FROM matches WHERE event_id=? AND round_name='Final' ORDER BY id LIMIT 1")
+            .get(matchEvent.event_id) as { id: number; home_team_id: number | null; away_team_id: number | null } | undefined
+          if (!finals) {
+            db.prepare("INSERT INTO matches (event_id,round_name,home_team_id,away_team_id,status) VALUES (?,?,?,?,?)")
+              .run(matchEvent.event_id, 'Final', winner, null, 'PROGRAMADO')
+          } else if (!finals.home_team_id) {
+            db.prepare('UPDATE matches SET home_team_id=? WHERE id=?').run(winner, finals.id)
+          } else if (!finals.away_team_id) {
+            db.prepare('UPDATE matches SET away_team_id=? WHERE id=?').run(winner, finals.id)
+          }
+        } else if (next) {
+          if (!next.home_team_id) db.prepare('UPDATE matches SET home_team_id=? WHERE id=?').run(winner, next.id)
+          else if (!next.away_team_id) db.prepare('UPDATE matches SET away_team_id=? WHERE id=?').run(winner, next.id)
+        }
+      }
+    }
+  }
+  res.json(db.prepare('SELECT * FROM matches WHERE id=?').get(matchId))
+})
+
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err)
   res.status(500).json({ error: 'Error interno del servidor' })

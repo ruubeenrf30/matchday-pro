@@ -1,20 +1,25 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, type DragEvent, type FormEvent, type ReactNode } from 'react'
 import {
-  Activity, CalendarDays, CirclePlus, LayoutDashboard, Menu,
-  Search, Trophy, Users, Volleyball, X,
+  Activity, ArrowLeft, CalendarDays, Check, ChevronRight, CirclePlus,
+  LayoutDashboard, Menu, RefreshCcw, Search, Shield, Trophy, Users,
+  Volleyball, X, Zap, GripVertical,
 } from 'lucide-react'
 
-type Tab = 'Resumen' | 'Competiciones' | 'Jugadores' | 'Partidos'
+type Sport = 'PADEL' | 'FUTBOL7'
+type Tab = 'Resumen' | 'Competiciones' | 'Equipo Balancer' | 'Jugadores' | 'Partidos'
+type Player = { id: number; name: string; nickname?: string; preferred_sport: Sport; elo: number; position?: string }
+type EventRow = { id: number; name: string; sport: Sport; format: string; status: string; team_count: number; match_count: number }
+type Match = {
+  id: number; event_id?: number; round_name: string; home_team_id?: number; away_team_id?: number;
+  home_name?: string; away_name?: string; home_score: number; away_score: number; sport_score?: string;
+  status: string; event_name?: string; mvp_player_id?: number
+}
+type Team = { id: number; name: string; sport: Sport; member_count?: number; event_id?: number }
+type Standing = { team_id: number; name: string; pj: number; pg: number; pe: number; pp: number; gf: number; gc: number; dif: number; puntos: number }
 type Dashboard = { players: number; events: number; matches: number; finished: number; recentEvents: EventRow[] }
-type Player = { id: number; name: string; nickname?: string; preferred_sport: 'PADEL'|'FUTBOL7'; elo: number; position?: string }
-type EventRow = { id: number; name: string; sport: 'PADEL'|'FUTBOL7'; format: string; status: string; team_count: number; match_count: number }
-type Match = { id: number; round_name: string; home_name?: string; away_name?: string; home_score: number; away_score: number; sport_score?: string; status: string; event_name?: string }
 
 const api = async <T,>(path: string, options?: RequestInit): Promise<T> => {
-  const response = await fetch(`/api${path}`, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  })
+  const response = await fetch(`/api${path}`, { headers: { 'Content-Type': 'application/json' }, ...options })
   if (!response.ok) {
     const body = await response.json().catch(() => ({ error: 'Error de API' }))
     throw new Error(body.error)
@@ -29,184 +34,254 @@ export default function App() {
   const [players, setPlayers] = useState<Player[]>([])
   const [events, setEvents] = useState<EventRow[]>([])
   const [matches, setMatches] = useState<Match[]>([])
+  const [teams, setTeams] = useState<Team[]>([])
   const [query, setQuery] = useState('')
-  const [modal, setModal] = useState<Tab | null>(null)
-  const [error, setError] = useState('')
   const [sidebar, setSidebar] = useState(false)
+  const [modal, setModal] = useState<'event'|'player'|'match'|'balance'|null>(null)
+  const [selectedMatch, setSelectedMatch] = useState<Match | null>(null)
+  const [error, setError] = useState('')
 
   const load = async () => {
     try {
-      const [dash, playerRows, eventRows, matchRows] = await Promise.all([
-        api<Dashboard>('/dashboard'),
-        api<Player[]>('/players'),
-        api<EventRow[]>('/events'),
-        api<Match[]>('/matches'),
+      const [dash, playerRows, eventRows, matchRows, teamRows] = await Promise.all([
+        api<Dashboard>('/dashboard'), api<Player[]>('/players'), api<EventRow[]>('/events'),
+        api<Match[]>('/matches'), api<Team[]>('/teams'),
       ])
-      setDashboard(dash); setPlayers(playerRows); setEvents(eventRows); setMatches(matchRows)
-      setError('')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo conectar con la API')
-    }
+      setDashboard(dash); setPlayers(playerRows); setEvents(eventRows); setMatches(matchRows); setTeams(teamRows); setError('')
+    } catch (err) { setError(err instanceof Error ? err.message : 'No se pudo conectar con la API') }
   }
-
   useEffect(() => { load() }, [])
 
   const nav: { name: Tab; icon: typeof LayoutDashboard }[] = [
-    { name: 'Resumen', icon: LayoutDashboard },
-    { name: 'Competiciones', icon: Trophy },
-    { name: 'Jugadores', icon: Users },
-    { name: 'Partidos', icon: Volleyball },
+    { name: 'Resumen', icon: LayoutDashboard }, { name: 'Competiciones', icon: Trophy },
+    { name: 'Equipo Balancer', icon: Users }, { name: 'Jugadores', icon: Shield }, { name: 'Partidos', icon: Volleyball },
   ]
 
-  const createItems: Partial<Record<Tab, { title: string; description: string }>> = {
-    Competiciones: { title: 'Nueva competición', description: 'Crea una liga, eliminatoria o americano.' },
-    Jugadores: { title: 'Nuevo jugador', description: 'Añade un jugador a tu comunidad.' },
-    Partidos: { title: 'Nuevo partido', description: 'Programa un partido o introduce su marcador.' },
-  }
-
   return (
-    <div className="min-h-screen flex bg-[#f4f5f7]">
-      <aside className={`${sidebar ? 'translate-x-0' : '-translate-x-full'} fixed z-40 h-screen w-64 bg-white border-r border-slate-200 px-4 py-5 transition-transform lg:static lg:translate-x-0`}>
-        <div className="flex items-center justify-between px-2 mb-8">
-          <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-xl bg-ink grid place-items-center text-lime"><Trophy size={20} /></div>
-            <div><div className="display font-extrabold tracking-tight">MATCHDAY</div><div className="text-[10px] font-bold tracking-[0.32em] text-slate-400">PRO</div></div>
-          </div>
+    <div className="min-h-screen bg-[#090b0f] text-slate-100 lg:flex">
+      <aside className={`${sidebar ? 'translate-x-0' : '-translate-x-full'} fixed z-40 h-screen w-[248px] border-r border-white/[0.07] bg-[#0d1016] px-3 py-5 transition-transform lg:sticky lg:top-0 lg:translate-x-0`}>
+        <div className="mb-8 flex items-center justify-between px-3">
+          <button onClick={() => setTab('Resumen')} className="flex items-center gap-3 text-left">
+            <div className="grid h-11 w-11 place-items-center rounded-xl bg-[#dfff73] text-[#10130b] shadow-[0_0_24px_rgba(223,255,115,.12)]"><Trophy size={21} /></div>
+            <div><div className="display text-[15px] font-extrabold tracking-[.08em]">MATCHDAY</div><div className="mt-0.5 text-[9px] font-bold tracking-[.35em] text-[#dfff73]">PRO</div></div>
+          </button>
           <button className="lg:hidden" onClick={() => setSidebar(false)}><X /></button>
         </div>
         <nav className="space-y-1">
           {nav.map(({ name, icon: Icon }) => (
             <button key={name} onClick={() => { setTab(name); setSidebar(false) }}
-              className={`w-full flex items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold transition ${tab === name ? 'bg-ink text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100'}`}>
-              <Icon size={19} /> {name}
+              className={`group flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold transition ${tab === name ? 'bg-[#dfff73] text-[#11150b] shadow-[0_8px_30px_rgba(223,255,115,.08)]' : 'text-slate-400 hover:bg-white/[0.05] hover:text-white'}`}>
+              <Icon size={18} strokeWidth={tab === name ? 2.5 : 2} />{name}
             </button>
           ))}
         </nav>
-        <div className="absolute bottom-5 left-4 right-4 rounded-2xl border border-slate-200 p-3">
-          <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-full bg-[#d9ff74] grid place-items-center font-bold text-xs">RF</div>
-            <div><p className="text-sm font-bold">Ruben F.</p><p className="text-xs text-slate-400">Administrador</p></div>
-          </div>
+        <div className="absolute bottom-5 left-3 right-3 rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3">
+          <div className="flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-full bg-[#dfff73] text-xs font-extrabold text-[#10130b]">RF</div><div><p className="text-sm font-bold">Ruben F.</p><p className="text-xs text-slate-500">Administrador</p></div></div>
         </div>
       </aside>
 
       <main className="min-w-0 flex-1">
-        <header className="h-20 px-5 lg:px-9 flex items-center justify-between border-b border-slate-200 bg-white/80 backdrop-blur">
-          <div className="flex items-center gap-3">
-            <button className="lg:hidden" onClick={() => setSidebar(true)}><Menu /></button>
-            <div className="relative hidden sm:block">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={17} />
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Buscar..." className="w-64 rounded-xl border border-slate-200 bg-slate-50 py-2.5 pl-10 pr-3 text-sm outline-none focus:border-slate-400" />
-            </div>
+        <header className="sticky top-0 z-30 h-[72px] border-b border-white/[0.07] bg-[#090b0f]/90 px-5 backdrop-blur-xl lg:px-8">
+          <div className="flex h-full items-center justify-between">
+            <div className="flex items-center gap-3"><button className="lg:hidden" onClick={() => setSidebar(true)}><Menu /></button><div className="relative hidden sm:block"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-600" size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar..." className="w-64 rounded-xl border border-white/[0.07] bg-white/[0.03] py-2.5 pl-10 pr-3 text-sm text-white outline-none focus:border-[#dfff73]/50"/></div></div>
+            {tab === 'Competiciones' && <button onClick={()=>setModal('event')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nueva competición</span></button>}
+            {tab === 'Jugadores' && <button onClick={()=>setModal('player')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo jugador</span></button>}
+            {tab === 'Equipo Balancer' && <div className="hidden rounded-full border border-white/[0.07] px-3 py-1.5 text-xs text-slate-400 sm:block">Balanceador inteligente</div>}
+            {tab === 'Partidos' && <button onClick={()=>setModal('match')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo partido</span></button>}
           </div>
-          {tab !== 'Resumen' && createItems[tab] && (
-            <button onClick={() => setModal(tab)} className="flex items-center gap-2 rounded-xl bg-ink px-4 py-3 text-sm font-bold text-white hover:bg-slate-800">
-              <CirclePlus size={18} /> <span className="hidden sm:inline">Crear nuevo</span>
-            </button>
-          )}
         </header>
 
-        <div className="mx-auto max-w-[1240px] p-5 lg:p-9">
-          {error && <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>}
-          {tab === 'Resumen' && <Overview dashboard={dashboard} events={events} matches={matches} setTab={setTab} />}
-          {tab === 'Competiciones' && <EventsView events={events.filter(e => e.name.toLowerCase().includes(query.toLowerCase()))} />}
-          {tab === 'Jugadores' && <PlayersView players={players.filter(p => p.name.toLowerCase().includes(query.toLowerCase()))} />}
-          {tab === 'Partidos' && <MatchesView matches={matches.filter(m => (m.home_name ?? '').toLowerCase().includes(query.toLowerCase()) || (m.away_name ?? '').toLowerCase().includes(query.toLowerCase()))} />}
+        <div className="mx-auto max-w-[1320px] p-5 lg:p-8">
+          {error && <div className="mb-5 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-300">{error}</div>}
+          {tab === 'Resumen' && <DashboardView dashboard={dashboard} events={events} matches={matches} setTab={setTab} openMatch={(m)=>{setSelectedMatch(m);setModal('match')}} />}
+          {tab === 'Competiciones' && <CompetitionsView events={events.filter(e=>e.name.toLowerCase().includes(query.toLowerCase()))} players={players} onChanged={load}/>}
+          {tab === 'Equipo Balancer' && <TeamBalancer players={players} teams={teams} onChanged={load}/>}
+          {tab === 'Jugadores' && <PlayersView players={players.filter(p=>p.name.toLowerCase().includes(query.toLowerCase()))} onChanged={load}/>}
+          {tab === 'Partidos' && <MatchesView matches={matches.filter(m=>(m.home_name??'').toLowerCase().includes(query.toLowerCase())||(m.away_name??'').toLowerCase().includes(query.toLowerCase())||(m.event_name??'').toLowerCase().includes(query.toLowerCase()))} onOpen={(m)=>{setSelectedMatch(m);setModal('match')}}/>}
         </div>
       </main>
 
-      {modal && createItems[modal] && (
-        <CreateModal tab={modal} info={createItems[modal]!} players={players} onClose={() => setModal(null)} onSaved={async () => { await load(); setModal(null) }} />
-      )}
+      {modal === 'event' && <EventModal onClose={()=>setModal(null)} onSaved={()=>{setModal(null);load()}}/>}
+      {modal === 'player' && <PlayerModal onClose={()=>setModal(null)} onSaved={()=>{setModal(null);load()}}/>}
+      {modal === 'match' && <MatchModal match={selectedMatch} players={players} teams={teams} events={events} onClose={()=>{setModal(null);setSelectedMatch(null)}} onSaved={()=>{setModal(null);setSelectedMatch(null);load()}}/>}
     </div>
   )
 }
 
-function Overview({ dashboard, events, matches, setTab }: { dashboard?: Dashboard; events: EventRow[]; matches: Match[]; setTab: (tab: Tab) => void }) {
-  const cards = [
-    { label: 'Jugadores', value: dashboard?.players ?? 0, icon: Users, color: 'bg-violet-100 text-violet-700' },
-    { label: 'Competiciones', value: dashboard?.events ?? 0, icon: Trophy, color: 'bg-orange-100 text-orange-700' },
-    { label: 'Partidos', value: dashboard?.matches ?? 0, icon: Activity, color: 'bg-sky-100 text-sky-700' },
-    { label: 'Finalizados', value: dashboard?.finished ?? 0, icon: CalendarDays, color: 'bg-lime-100 text-lime-700' },
-  ]
-  return (
-    <>
-      <div className="mb-7 flex items-end justify-between">
-        <div><p className="mb-1 text-sm font-semibold text-slate-400">Viernes, 29 noviembre</p><h1 className="display text-3xl font-extrabold tracking-tight">Resumen general</h1></div>
-      </div>
-      <section className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-5">
-        {cards.map(({ label, value, icon: Icon, color }) => (
-          <div key={label} className="rounded-2xl border border-slate-200 bg-white p-5">
-            <div className={`mb-5 grid h-10 w-10 place-items-center rounded-xl ${color}`}><Icon size={20} /></div>
-            <p className="display text-3xl font-extrabold">{value}</p><p className="mt-1 text-sm font-medium text-slate-500">{label}</p>
-          </div>
-        ))}
-      </section>
-      <section className="mt-6 grid gap-5 lg:grid-cols-[1.4fr_1fr]">
-        <div className="rounded-2xl border border-slate-200 bg-white p-5">
-          <div className="mb-5 flex items-center justify-between"><h2 className="display font-extrabold">Competiciones activas</h2><button onClick={() => setTab('Competiciones')} className="text-sm font-bold text-slate-500">Ver todas</button></div>
-          <div className="space-y-3">
-            {events.map(event => (
-              <div key={event.id} className="flex items-center justify-between rounded-xl bg-slate-50 p-4">
-                <div className="flex items-center gap-3"><div className={`grid h-11 w-11 place-items-center rounded-xl ${event.sport === 'PADEL' ? 'bg-violet-100 text-violet-700' : 'bg-sky-100 text-sky-700'}`}><Trophy size={18}/></div><div><p className="font-bold">{event.name}</p><p className="text-xs text-slate-400">{event.format.split('_').join(' ')} · {event.team_count} equipos</p></div></div>
-                <span className="rounded-full bg-lime px-3 py-1 text-xs font-bold">{event.status}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-5">
-          <h2 className="display mb-5 font-extrabold">Últimos partidos</h2>
-          <div className="space-y-3">
-            {matches.slice(0,4).map(match => (
-              <div key={match.id} className="flex items-center justify-between border-b border-slate-100 pb-3 last:border-0">
-                <div><p className="text-sm font-bold">{match.home_name ?? 'Por definir'} <span className="text-slate-400">vs</span> {match.away_name ?? 'Por definir'}</p><p className="mt-1 text-xs text-slate-400">{match.round_name}</p></div>
-                {match.status === 'FINALIZADO' ? <div className="font-extrabold">{match.home_score}-{match.away_score}</div> : <span className="rounded-full bg-slate-100 px-2 py-1 text-[10px] font-bold text-slate-500">{match.status}</span>}
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-    </>
-  )
+function PageTitle({ eyebrow, title, subtitle }: { eyebrow: string; title: string; subtitle?: string }) {
+  return <div className="mb-7"><p className="mb-1 text-xs font-bold uppercase tracking-[.18em] text-[#dfff73]">{eyebrow}</p><h1 className="display text-3xl font-extrabold tracking-tight text-white">{title}</h1>{subtitle&&<p className="mt-2 text-sm text-slate-500">{subtitle}</p>}</div>
 }
 
-function EventsView({ events }: { events: EventRow[] }) {
-  return <><PageTitle title="Competiciones" subtitle="Gestiona ligas, eliminatorias y americanos" /><div className="grid gap-4 md:grid-cols-2">
-    {events.map(e => <div key={e.id} className="rounded-2xl border border-slate-200 bg-white p-5"><div className="flex justify-between"><div className="grid h-11 w-11 place-items-center rounded-xl bg-ink text-lime"><Trophy size={20}/></div><span className="h-fit rounded-full bg-slate-100 px-3 py-1 text-xs font-bold">{e.status}</span></div><h3 className="display mt-5 text-xl font-extrabold">{e.name}</h3><p className="mt-1 text-sm text-slate-500">{e.sport === 'PADEL' ? 'Pádel' : 'Fútbol 7'} · {e.format.split('_').join(' ')}</p><div className="mt-5 flex gap-5 border-t border-slate-100 pt-4 text-sm"><span><b>{e.team_count}</b> equipos</span><span><b>{e.match_count}</b> partidos</span></div></div>)}
-  </div></>
-}
-function PlayersView({ players }: { players: Player[] }) {
-  return <><PageTitle title="Jugadores" subtitle="Plantilla y niveles de la comunidad" /><div className="overflow-hidden rounded-2xl border border-slate-200 bg-white"><table className="w-full text-left"><thead className="border-b border-slate-100 text-xs uppercase text-slate-400"><tr><th className="px-5 py-4">Jugador</th><th className="px-5 py-4">Deporte</th><th className="px-5 py-4">Posición</th><th className="px-5 py-4 text-right">ELO</th></tr></thead><tbody>{players.map(p => <tr key={p.id} className="border-b border-slate-100 last:border-0"><td className="px-5 py-4"><div className="flex items-center gap-3"><div className="grid h-9 w-9 place-items-center rounded-full bg-slate-900 text-xs font-bold text-lime">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div><b>{p.name}</b>{p.nickname && <p className="text-xs text-slate-400">"{p.nickname}"</p>}</div></div></td><td className="px-5 py-4 text-sm">{p.preferred_sport === 'PADEL' ? 'Pádel' : 'Fútbol 7'}</td><td className="px-5 py-4 text-sm text-slate-500">{p.position || '—'}</td><td className="px-5 py-4 text-right font-extrabold">{p.elo}</td></tr>)}</tbody></table></div></>
-}
-function MatchesView({ matches }: { matches: Match[] }) {
-  return <><PageTitle title="Partidos" subtitle="Calendario y resultados" /><div className="space-y-3">{matches.map(m => <div key={m.id} className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-5"><div><p className="text-xs font-bold text-slate-400">{m.round_name} · {m.event_name}</p><h3 className="mt-2 font-bold">{m.home_name ?? 'Por definir'} <span className="mx-2 text-slate-300">vs</span> {m.away_name ?? 'Por definir'}</h3>{m.sport_score && <p className="mt-1 text-xs text-slate-400">{m.sport_score}</p>}</div><div className="text-right">{m.status === 'FINALIZADO' ? <b className="text-xl">{m.home_score}-{m.away_score}</b> : <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-bold">{m.status}</span>}</div></div>)}</div></>
-}
-function PageTitle({ title, subtitle }: { title: string; subtitle: string }) {
-  return <div className="mb-7"><p className="mb-1 text-sm font-semibold text-slate-400">MatchDay Pro</p><h1 className="display text-3xl font-extrabold">{title}</h1><p className="mt-1 text-sm text-slate-500">{subtitle}</p></div>
+function DashboardView({ dashboard, events, matches, setTab, openMatch }: { dashboard?:Dashboard; events:EventRow[]; matches:Match[]; setTab:(t:Tab)=>void; openMatch:(m:Match)=>void }) {
+  const cards=[{label:'Jugadores',value:dashboard?.players??0,icon:Users,color:'text-violet-300 bg-violet-400/10'},{label:'Competiciones',value:dashboard?.events??0,icon:Trophy,color:'text-orange-300 bg-orange-400/10'},{label:'Partidos',value:dashboard?.matches??0,icon:Activity,color:'text-sky-300 bg-sky-400/10'},{label:'Finalizados',value:dashboard?.finished??0,icon:Check,color:'text-[#dfff73] bg-[#dfff73]/10'}]
+  return <><PageTitle eyebrow="Centro de control" title="Resumen general" subtitle="Tu comunidad deportiva, de un vistazo"/><section className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">{cards.map(({label,value,icon:Icon,color})=><div key={label} className="card p-5"><div className={`mb-5 grid h-10 w-10 place-items-center rounded-xl ${color}`}><Icon size={19}/></div><p className="display text-3xl font-extrabold">{value}</p><p className="mt-1 text-sm text-slate-500">{label}</p></div>)}</section>
+    <section className="mt-5 grid gap-4 xl:grid-cols-[1.35fr_.65fr]"><div className="card p-5"><div className="mb-5 flex items-center justify-between"><h2 className="display font-extrabold">Competiciones activas</h2><button onClick={()=>setTab('Competiciones')} className="text-xs font-bold text-slate-500 hover:text-white">Ver todas <ChevronRight className="inline" size={14}/></button></div><div className="space-y-2">{events.map(e=><button key={e.id} onClick={()=>setTab('Competiciones')} className="flex w-full items-center justify-between rounded-xl border border-white/[0.055] bg-white/[0.025] p-4 text-left transition hover:border-[#dfff73]/30"><div className="flex items-center gap-3"><div className={`grid h-11 w-11 place-items-center rounded-xl ${e.sport==='PADEL'?'bg-violet-400/10 text-violet-300':'bg-sky-400/10 text-sky-300'}`}><Trophy size={18}/></div><div><p className="font-bold">{e.name}</p><p className="mt-1 text-xs text-slate-500">{e.format.split('_').join(' ')} · {e.team_count} equipos</p></div></div><span className="status-dot">{e.status}</span></button>)}</div></div>
+    <div className="card p-5"><h2 className="display mb-5 font-extrabold">Próximos partidos</h2><div className="space-y-2">{matches.filter(m=>m.status!=='FINALIZADO').slice(0,5).map(m=><button key={m.id} onClick={()=>openMatch(m)} className="flex w-full items-center justify-between rounded-xl border border-white/[0.055] p-3 text-left hover:bg-white/[0.025]"><div><p className="text-sm font-bold">{m.home_name??'Por definir'} <span className="text-slate-600">vs</span> {m.away_name??'Por definir'}</p><p className="mt-1 text-xs text-slate-500">{m.round_name}</p></div><ChevronRight size={16} className="text-slate-600"/></button>)}</div></div></section></>
 }
 
-function CreateModal({ tab, info, players, onClose, onSaved }: { tab: Tab; info: { title: string; description: string }; players: Player[]; onClose: () => void; onSaved: () => void }) {
-  const [name, setName] = useState('')
-  const [sport, setSport] = useState<'PADEL'|'FUTBOL7'>('PADEL')
-  const [format, setFormat] = useState('LIGA')
-  const [elo, setElo] = useState('75')
-  const [position, setPosition] = useState('')
-  const [saving, setSaving] = useState(false)
+function CompetitionsView({ events, players, onChanged }: { events:EventRow[]; players:Player[]; onChanged:()=>void }) {
+  const [selected, setSelected] = useState<number|null>(null)
+  const [detail, setDetail] = useState<any>(null)
+  const [standings, setStandings] = useState<Standing[]>([])
+  const [loading, setLoading] = useState(false)
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault(); setSaving(true)
-    try {
-      if (tab === 'Jugadores') await api('/players', { method: 'POST', body: JSON.stringify({ name, nickname: null, preferred_sport: sport, elo: Number(elo), position: position || null }) })
-      if (tab === 'Competiciones') await api('/events', { method: 'POST', body: JSON.stringify({ name, sport, format, status: 'ACTIVO' }) })
-      if (tab === 'Partidos') await api('/matches', { method: 'POST', body: JSON.stringify({ round_name: name || 'Jornada 1', home_team_id: null, away_team_id: null, status: 'PROGRAMADO' }) })
-      onSaved()
-    } catch (err) { alert(err instanceof Error ? err.message : 'Error al guardar') }
-    finally { setSaving(false) }
+  const openEvent = async (id:number) => {
+    setSelected(id); setLoading(true)
+    try { const [d,s]=await Promise.all([api<any>(`/events/${id}`),api<Standing[]>(`/events/${id}/standings`)]); setDetail(d);setStandings(s) } finally {setLoading(false)}
   }
-  return <div className="fixed inset-0 z-50 grid place-items-center bg-slate-950/40 p-4" onMouseDown={onClose}><form onSubmit={submit} onMouseDown={e=>e.stopPropagation()} className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"><div className="flex justify-between"><div><h2 className="display text-xl font-extrabold">{info.title}</h2><p className="mt-1 text-sm text-slate-500">{info.description}</p></div><button type="button" onClick={onClose}><X size={20}/></button></div><div className="mt-6 space-y-4">
-    <label className="block text-sm font-bold">{tab === 'Jugadores' ? 'Nombre' : tab === 'Partidos' ? 'Ronda / jornada' : 'Nombre'}<input required value={name} onChange={e=>setName(e.target.value)} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-3 outline-none focus:border-slate-400"/></label>
-    {(tab === 'Jugadores' || tab === 'Competiciones') && <label className="block text-sm font-bold">Deporte<select value={sport} onChange={e=>setSport(e.target.value as 'PADEL'|'FUTBOL7')} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-3"><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label>}
-    {tab === 'Jugadores' && <><label className="block text-sm font-bold">ELO<input type="number" min="1" max="100" value={elo} onChange={e=>setElo(e.target.value)} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-3"/></label><label className="block text-sm font-bold">Posición / lado<input value={position} onChange={e=>setPosition(e.target.value)} placeholder={sport === 'PADEL' ? 'Drive / Revés' : 'Portero / Defensa / Medio / Delantero'} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-3"/></label></>}
-    {tab === 'Competiciones' && <label className="block text-sm font-bold">Formato<select value={format} onChange={e=>setFormat(e.target.value)} className="mt-2 w-full rounded-xl border border-slate-200 px-3 py-3"><option value="LIGA">Liga</option><option value="ELIMINATORIA">Eliminatoria</option><option value="AMERICANO_PADEL">Americano Pádel</option></select></label>}
-  </div><button disabled={saving} className="mt-6 w-full rounded-xl bg-ink py-3 font-bold text-white">{saving ? 'Guardando...' : 'Guardar'}</button></form></div>
+  const generate = async () => {
+    if (!selected) return
+    await api(`/events/${selected}/generate-fixtures`,{method:'POST',body:JSON.stringify({event_id:selected})})
+    await openEvent(selected);onChanged()
+  }
+  if (selected && detail) return <CompetitionDetail event={detail.event} detail={detail} standings={standings} players={players} loading={loading} onBack={()=>setSelected(null)} onGenerate={generate} onRefresh={()=>openEvent(selected)} onChanged={onChanged}/>
+  return <><PageTitle eyebrow="Competición" title="Competiciones" subtitle="Ligas, eliminatorias y americanos"/><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{events.map(e=><button key={e.id} onClick={()=>openEvent(e.id)} className="card group p-5 text-left transition hover:-translate-y-0.5 hover:border-[#dfff73]/25"><div className="flex justify-between"><div className={`grid h-12 w-12 place-items-center rounded-xl ${e.sport==='PADEL'?'bg-violet-400/10 text-violet-300':'bg-sky-400/10 text-sky-300'}`}><Trophy size={20}/></div><span className="status-dot">{e.status}</span></div><h3 className="display mt-5 text-xl font-extrabold">{e.name}</h3><p className="mt-1 text-sm text-slate-500">{e.sport==='PADEL'?'Pádel':'Fútbol 7'} · {e.format.split('_').join(' ')}</p><div className="mt-5 flex gap-5 border-t border-white/[0.06] pt-4 text-xs text-slate-400"><span><b className="text-white">{e.team_count}</b> equipos</span><span><b className="text-white">{e.match_count}</b> partidos</span></div></button>)}</div></>
+}
+
+function CompetitionDetail({ event, detail, standings, players, loading, onBack, onGenerate, onRefresh, onChanged }: { event:any; detail:any; standings:Standing[]; players:Player[]; loading:boolean; onBack:()=>void; onGenerate:()=>Promise<void>; onRefresh:()=>Promise<void>; onChanged:()=>void }) {
+  const [acta, setActa] = useState<Match|null>(null)
+  const matches:Match[]=detail.matches.map((m:any)=>({...m,home_name:m.home_name,away_name:m.away_name}))
+  return <><button onClick={onBack} className="mb-5 flex items-center gap-2 text-sm font-bold text-slate-500 hover:text-white"><ArrowLeft size={16}/>Todas las competiciones</button><div className="mb-6 flex flex-wrap items-end justify-between gap-4"><PageTitle eyebrow={`${event.sport==='PADEL'?'Pádel':'Fútbol 7'} · ${event.format.split('_').join(' ')}`} title={event.name}/><button onClick={onGenerate} disabled={loading} className="btn-primary"><RefreshCcw size={16}/>Generar calendario</button></div>
+    {event.format==='LIGA' && <><LeagueTable standings={standings}/><MatchList matches={matches} onOpen={setActa}/></>}
+    {event.format==='ELIMINATORIA' && <Bracket matches={matches} onOpen={setActa}/>}
+    {event.format==='AMERICANO_PADEL' && <Americano matches={matches} standings={standings} teams={detail.teams} players={players} onOpen={setActa}/>}
+    {acta&&<MatchModal match={acta} players={players} teams={detail.teams} events={[event]} onClose={()=>setActa(null)} onSaved={()=>{setActa(null);onRefresh();onChanged()}}/>}
+  </>
+}
+
+function LeagueTable({ standings }: { standings:Standing[] }) {
+  return <div className="card mb-5 overflow-x-auto"><div className="flex min-w-[720px] items-center justify-between px-5 py-4"><h2 className="display font-extrabold">Clasificación</h2><span className="text-xs text-slate-500">{standings.length} equipos</span></div><table className="min-w-[720px] w-full text-sm"><thead className="border-y border-white/[0.06] text-[10px] uppercase tracking-wider text-slate-600"><tr><th className="px-5 py-3 text-left">Pos</th><th className="px-3 py-3 text-left">Equipo</th>{['PJ','PG','PE','PP','GF','GC','Dif','Pts'].map(x=><th key={x} className="px-2 py-3 text-center">{x}</th>)}</tr></thead><tbody>{standings.map((row,i)=><tr key={row.team_id} className="border-b border-white/[0.04] last:border-0"><td className="px-5 py-3 font-extrabold text-slate-500">{i+1}</td><td className="px-3 py-3 font-bold">{row.name}</td><td className="td">{row.pj}</td><td className="td text-[#dfff73]">{row.pg}</td><td className="td">{row.pe}</td><td className="td">{row.pp}</td><td className="td">{row.gf}</td><td className="td">{row.gc}</td><td className="td">{row.dif>0?'+':''}{row.dif}</td><td className="td font-extrabold text-white">{row.puntos}</td></tr>)}</tbody></table></div>
+}
+
+function MatchList({ matches, onOpen }: { matches:Match[]; onOpen:(m:Match)=>void }) {
+  return <div className="card p-5"><h2 className="display mb-4 font-extrabold">Calendario</h2><div className="grid gap-2 md:grid-cols-2">{matches.map(m=><button key={m.id} onClick={()=>onOpen(m)} className="flex items-center justify-between rounded-xl border border-white/[0.055] p-4 text-left hover:border-[#dfff73]/25"><div><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name}</p><p className="mt-2 text-sm font-bold">{m.home_name??'Por definir'} <span className="text-slate-600">vs</span> {m.away_name??'Por definir'}</p></div>{m.status==='FINALIZADO'?<b>{m.home_score}-{m.away_score}</b>:<span className="rounded-full bg-white/[0.05] px-2 py-1 text-[10px] text-slate-400">{m.status}</span>}</button>)}</div></div>
+}
+
+function Bracket({ matches, onOpen }: { matches:Match[]; onOpen:(m:Match)=>void }) {
+  const quarter=matches.filter(m=>m.round_name==='Cuartos'); const semi=matches.filter(m=>m.round_name==='Semifinal')
+  const columns=[quarter.length?quarter:[''],semi.length?semi:[''],[]].map(x=>Array.isArray(x)?x:[x])
+  return <div className="card overflow-x-auto p-6"><h2 className="display mb-6 font-extrabold">Cuadro eliminatorio</h2><div className="flex min-w-[760px] items-center gap-8">{columns.map((round,i)=><div key={i} className="flex min-w-[220px] flex-1 flex-col justify-around gap-8">{round.map((m:any,j)=><div key={j||i}>{typeof m==='object'&&m.id?<button onClick={()=>onOpen(m)} className="w-full rounded-xl border border-white/[0.08] bg-white/[0.025] p-4 text-left hover:border-[#dfff73]/30"><p className="mb-3 text-[10px] font-bold text-slate-600">{m.round_name}</p><div className="flex justify-between border-b border-white/[0.05] pb-2"><span>{m.home_name??'Por definir'}</span><b>{m.status==='FINALIZADO'?m.home_score:'-'}</b></div><div className="mt-2 flex justify-between"><span>{m.away_name??'Por definir'}</span><b>{m.status==='FINALIZADO'?m.away_score:'-'}</b></div></button>:<div className="h-20 rounded-xl border border-dashed border-white/[0.08] p-4 text-xs text-slate-600">{i===2?'Final':'Esperando clasificados'}</div>}</div>)}</div>)}</div></div>
+}
+
+function Americano({ matches, standings, teams, players, onOpen }: { matches:Match[]; standings:Standing[]; teams:any[]; players:Player[]; onOpen:(m:Match)=>void }) {
+  const rotation=matches.length?matches:Array.from({length:3},(_,i)=>({id:i,round_name:`Pista ${i+1}`,home_name:'Pareja A',away_name:'Pareja B',status:'PROGRAMADO',home_score:0,away_score:0}))
+  return <div className="grid gap-5 lg:grid-cols-[1fr_320px]"><div className="card p-5"><h2 className="display mb-4 font-extrabold">Rotación por pistas</h2><div className="grid gap-3 sm:grid-cols-2">{rotation.map((m:any,i)=><button key={m.id??i} onClick={()=>m.id<=0?undefined:onOpen(m)} className="rounded-xl border border-white/[0.07] p-4 text-left"><p className="text-xs text-slate-500">{m.round_name}</p><p className="mt-3 font-bold">{m.home_name??'Pareja A'} <span className="text-slate-600">vs</span> {m.away_name??'Pareja B'}</p></button>)}</div></div><div className="card p-5"><h2 className="display mb-4 font-extrabold">Puntos individuales</h2>{players.slice(0,8).map(p=><div key={p.id} className="flex items-center justify-between border-b border-white/[0.05] py-3 last:border-0"><span className="text-sm font-semibold">{p.name}</span><b className="text-[#dfff73]">{p.elo}</b></div>)}</div></div>
+}
+
+function TeamBalancer({ players, teams, onChanged }: { players:Player[]; teams:Team[]; onChanged:()=>void }) {
+  const [sport,setSport]=useState<Sport>('FUTBOL7')
+  const [selected,setSelected]=useState<number[]>([])
+  const [groups,setGroups]=useState<Player[][]>([])
+  const [selectedCard,setSelectedCard]=useState<{group:number;index:number}|null>(null)
+  const [teamCount,setTeamCount]=useState(2)
+
+  useEffect(()=>{ setSelected([]); setGroups([]); setTeamCount(sport==='FUTBOL7'?2:2) },[sport])
+  const sportPlayers=players.filter(p=>p.preferred_sport===sport)
+
+  const generate=()=>{
+    const pool=sportPlayers.filter(p=>selected.includes(p.id))
+    if(pool.length<teamCount) return
+    if(sport==='FUTBOL7') {
+      const keepers=pool.filter(p=>/portero/i.test(p.position??'')).sort((a,b)=>b.elo-a.elo)
+      const rest=pool.filter(p=>!/portero/i.test(p.position??'')).sort((a,b)=>b.elo-a.elo)
+      const result:Array<Player[]>=Array.from({length:teamCount},()=>[])
+      keepers.forEach((p,i)=>result[i%teamCount].push(p))
+      rest.forEach((p,i)=>result[i%teamCount].push(p))
+      setGroups(result)
+    } else {
+      const sorted=[...pool].sort((a,b)=>b.elo-a.elo)
+      const result:Array<Player[]>=Array.from({length:teamCount},()=>[])
+      sorted.forEach((p,i)=>result[i%teamCount].push(p))
+      setGroups(result)
+    }
+  }
+
+  const onDrop=(e:DragEvent,group:number)=>{
+    e.preventDefault()
+    const [sourceIndex,sourceGroup]=e.dataTransfer.getData('text/plain').split(':').map(Number)
+    if(Number.isNaN(sourceIndex)||sourceGroup===group) return
+    const next=groups.map(g=>[...g])
+    const [player]=next[sourceGroup].splice(sourceIndex,1)
+    next[group].push(player)
+    setGroups(next)
+  }
+  const clickCard=(group:number,index:number)=>{
+    if(!selectedCard){setSelectedCard({group,index});return}
+    if(selectedCard.group===group&&selectedCard.index===index){setSelectedCard(null);return}
+    const next=groups.map(g=>[...g])
+    const [a]=next[selectedCard.group].splice(selectedCard.index,1)
+    const [b]=next[group].splice(index,1)
+    next[selectedCard.group].splice(selectedCard.index,0,b)
+    next[group].splice(index,0,a)
+    setGroups(next);setSelectedCard(null)
+  }
+  const confirm=async()=>{
+    if(!groups.length)return
+    for(let i=0;i<groups.length;i++){
+      await api('/teams',{method:'POST',body:JSON.stringify({name:`Equipo ${i+1}`,sport,player_ids:groups[i].map(p=>p.id)})})
+    }
+    onChanged()
+  }
+  const average=(group:Player[])=>group.length?Math.round(group.reduce((sum,p)=>sum+p.elo,0)/group.length):0
+
+  return <><PageTitle eyebrow="Generador" title="Team Balancer" subtitle="Convocatoria equilibrada por nivel y posición"/><div className="grid gap-5 xl:grid-cols-[320px_1fr]"><aside className="card h-fit p-5"><div className="mb-5 flex rounded-xl bg-black/20 p-1">{(['FUTBOL7','PADEL'] as Sport[]).map(s=><button key={s} onClick={()=>setSport(s)} className={`flex-1 rounded-lg py-2 text-xs font-bold ${sport===s?'bg-[#dfff73] text-[#10130b]':'text-slate-500'}`}>{s==='FUTBOL7'?'Fútbol 7':'Pádel'}</button>)}</div><div className="mb-4 flex items-center justify-between"><span className="text-sm font-bold">Convocados</span><span className="text-xs text-slate-500">{selected.length} seleccionados</span></div><div className="max-h-[420px] space-y-1 overflow-y-auto pr-1">{sportPlayers.map(p=><button key={p.id} onClick={()=>setSelected(v=>v.includes(p.id)?v.filter(id=>id!==p.id):[...v,p.id])} className={`flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition ${selected.includes(p.id)?'bg-[#dfff73]/10':'hover:bg-white/[0.03]'}`}><span className={`grid h-5 w-5 place-items-center rounded-md border ${selected.includes(p.id)?'border-[#dfff73] bg-[#dfff73] text-[#10130b]':'border-slate-700'}`}>{selected.includes(p.id)&&<Check size={13}/>}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??'Sin posición'}</p></div><b className="text-xs text-slate-400">{p.elo}</b></button>)}</div><button onClick={generate} disabled={selected.length<teamCount} className="btn-primary mt-5 w-full justify-center"><Zap size={16}/>Generar equipos</button></aside>
+    <section><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-bold text-slate-500">EQUIPOS GENERADOS</p><p className="mt-1 text-sm text-slate-400">{groups.length?`${groups.length} equipos · Diferencia: ${Math.max(...groups.map(average))-Math.min(...groups.map(average))} ELO`:'Selecciona convocados y genera la distribución'}</p></div>{groups.length>0&&<button onClick={confirm} className="btn-primary"><Check size={16}/>Confirmar</button>}</div>{groups.length?<div className={`grid gap-4 ${groups.length===2?'md:grid-cols-2':groups.length<=4?'md:grid-cols-2 xl:grid-cols-4':'md:grid-cols-3'}`}>{groups.map((group,i)=><div key={i} onDragOver={e=>e.preventDefault()} onDrop={e=>onDrop(e,i)} className="min-h-[280px] rounded-2xl border border-white/[0.07] bg-white/[0.025] p-4"><div className="mb-4 flex items-center justify-between"><div><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Equipo {i+1}</p><p className="mt-1 text-xs text-slate-400">Media <b className="text-[#dfff73]">{average(group)}</b></p></div><div className="grid h-9 w-9 place-items-center rounded-lg bg-white/[0.05] text-xs font-bold">{group.length}</div></div><div className="space-y-2">{group.map((p,j)=><div key={p.id} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',`${j}:${i}`)} onClick={()=>clickCard(i,j)} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition ${selectedCard?.group===i&&selectedCard.index===j?'border-[#dfff73] bg-[#dfff73]/10':'border-white/[0.06] bg-[#0d1016] hover:border-white/[0.14]'}`}><GripVertical size={14} className="text-slate-700"/><div className="grid h-8 w-8 place-items-center rounded-full bg-slate-800 text-[10px] font-bold">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??(sport==='PADEL'?'Pádel':'Fútbol 7')}</p></div><b className="text-xs text-[#dfff73]">{p.elo}</b></div>)}</div></div>)}</div>:<div className="grid min-h-[320px] place-items-center rounded-2xl border border-dashed border-white/[0.08] text-center"><div><Users size={28} className="mx-auto mb-3 text-slate-700"/><p className="text-sm font-bold text-slate-400">Los equipos aparecerán aquí</p><p className="mt-1 text-xs text-slate-600">Puedes intercambiar jugadores por clic o arrastre</p></div></div>}</section></div></>
+}
+
+function PlayersView({ players,onChanged }: { players:Player[];onChanged:()=>void }) {
+  const remove=async(id:number)=>{if(confirm('¿Eliminar jugador?')){await api(`/players/${id}`,{method:'DELETE'});onChanged()}}
+  return <><PageTitle eyebrow="Plantilla" title="Jugadores" subtitle="ELO, deporte y posición preferida"/><div className="card overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead className="border-b border-white/[0.06] text-[10px] uppercase tracking-wider text-slate-600"><tr><th className="px-5 py-4">Jugador</th><th className="px-5 py-4">Deporte</th><th className="px-5 py-4">Posición / lado</th><th className="px-5 py-4 text-right">ELO</th><th className="px-5 py-4"></th></tr></thead><tbody>{players.map(p=><tr key={p.id} className="border-b border-white/[0.04] last:border-0"><td className="px-5 py-4"><div className="flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] text-xs font-extrabold text-[#dfff73]">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div><b>{p.name}</b>{p.nickname&&<p className="text-xs text-slate-600">"{p.nickname}"</p>}</div></div></td><td className="px-5 py-4 text-sm">{p.preferred_sport==='PADEL'?'Pádel':'Fútbol 7'}</td><td className="px-5 py-4 text-sm text-slate-500">{p.position??'—'}</td><td className="px-5 py-4 text-right"><span className="rounded-lg bg-[#dfff73]/10 px-2.5 py-1.5 font-extrabold text-[#dfff73]">{p.elo}</span></td><td className="px-5 py-4 text-right"><button onClick={()=>remove(p.id)} className="text-slate-600 hover:text-red-400"><X size={16}/></button></td></tr>)}</tbody></table></div></>
+}
+
+function MatchesView({ matches,onOpen }: { matches:Match[];onOpen:(m:Match)=>void }) {
+  return <><PageTitle eyebrow="Calendario" title="Partidos" subtitle="Actas, resultados y estadísticas"/><div className="grid gap-3">{matches.map(m=><button key={m.id} onClick={()=>onOpen(m)} className="card flex items-center justify-between p-5 text-left transition hover:border-[#dfff73]/25"><div className="min-w-0"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name} · {m.event_name??'Partido suelto'}</p><h3 className="mt-2 truncate font-bold">{m.home_name??'Por definir'} <span className="mx-2 text-slate-600">vs</span> {m.away_name??'Por definir'}</h3></div><div className="ml-4 text-right">{m.status==='FINALIZADO'?<b className="text-xl">{m.home_score}-{m.away_score}</b>:<span className="status-dot">{m.status}</span>}</div></button>)}</div></>
+}
+
+function ModalShell({ title, subtitle, onClose, children }: { title:string;subtitle:string;onClose:()=>void;children:ReactNode }) {
+  return <div className="fixed inset-0 z-[60] grid place-items-center overflow-y-auto bg-black/70 p-3 backdrop-blur-sm" onMouseDown={onClose}><div onMouseDown={e=>e.stopPropagation()} className="my-4 w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#11141a] p-5 shadow-2xl sm:p-6"><div className="flex justify-between gap-4"><div><h2 className="display text-xl font-extrabold">{title}</h2><p className="mt-1 text-sm text-slate-500">{subtitle}</p></div><button onClick={onClose} className="h-fit text-slate-500 hover:text-white"><X size={20}/></button></div>{children}</div></div>
+}
+
+function EventModal({ onClose,onSaved }: { onClose:()=>void;onSaved:()=>void }) {
+  const [name,setName]=useState('');const [sport,setSport]=useState<Sport>('PADEL');const [format,setFormat]=useState('LIGA');const [saving,setSaving]=useState(false)
+  const submit=async(e:FormEvent)=>{e.preventDefault();setSaving(true);try{await api('/events',{method:'POST',body:JSON.stringify({name,sport,format,status:'ACTIVO'})});onSaved()}catch(err){alert(err instanceof Error?err.message:'Error')}finally{setSaving(false)}}
+  return <ModalShell title="Nueva competición" subtitle="Configura el formato de juego" onClose={onClose}><form onSubmit={submit} className="mt-6 space-y-4"><label className="field">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Ej. Copa Viernes"/></label><div className="grid gap-4 sm:grid-cols-2"><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Formato<select value={format} onChange={e=>setFormat(e.target.value)}><option value="LIGA">Liga</option><option value="ELIMINATORIA">Eliminatoria</option><option value="AMERICANO_PADEL" disabled={sport==='FUTBOL7'}>Americano Pádel</option></select></label></div><button disabled={saving} className="btn-primary w-full justify-center py-3">{saving?'Guardando...':'Crear competición'}</button></form></ModalShell>
+}
+
+function PlayerModal({ onClose,onSaved }: { onClose:()=>void;onSaved:()=>void }) {
+  const [name,setName]=useState('');const [nickname,setNickname]=useState('');const [sport,setSport]=useState<Sport>('PADEL');const [elo,setElo]=useState('75');const [position,setPosition]=useState('');const [saving,setSaving]=useState(false)
+  const submit=async(e:FormEvent)=>{e.preventDefault();setSaving(true);try{await api('/players',{method:'POST',body:JSON.stringify({name,nickname:nickname||null,preferred_sport:sport,elo:Number(elo),position:position||null})});onSaved()}catch(err){alert(err instanceof Error?err.message:'Error')}finally{setSaving(false)}}
+  return <ModalShell title="Nuevo jugador" subtitle="Añade un perfil a la plantilla" onClose={onClose}><form onSubmit={submit} className="mt-6 grid gap-4 sm:grid-cols-2"><label className="field sm:col-span-2">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Nombre completo"/></label><label className="field">Apodo<input value={nickname} onChange={e=>setNickname(e.target.value)} placeholder='Ej. "El Muralla"'/></label><label className="field">ELO<input type="number" min="1" max="100" value={elo} onChange={e=>setElo(e.target.value)}/></label><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Posición / lado<input value={position} onChange={e=>setPosition(e.target.value)} placeholder={sport==='PADEL'?'Drive / Revés':'Portero / Defensa / Medio / Delantero'}/></label><button disabled={saving} className="btn-primary sm:col-span-2 justify-center py-3">{saving?'Guardando...':'Crear jugador'}</button></form></ModalShell>
+}
+
+function MatchModal({ match,players,teams,events,onClose,onSaved }: { match:Match|null;players:Player[];teams:Team[]|any[];events:EventRow[]|any[];onClose:()=>void;onSaved:()=>void }) {
+  const [round,setRound]=useState(match?.round_name??'Jornada 1')
+  const [eventId,setEventId]=useState(String(match?.event_id??events[0]?.id??''))
+  const [home,setHome]=useState(String(match?.home_team_id??teams[0]?.id??''))
+  const [away,setAway]=useState(String(match?.away_team_id??teams[1]?.id??''))
+  const [homeScore,setHomeScore]=useState(String(match?.home_score??0))
+  const [awayScore,setAwayScore]=useState(String(match?.away_score??0))
+  const [sportScore,setSportScore]=useState(match?.sport_score??'')
+  const [mvp,setMvp]=useState(String(match?.mvp_player_id??''))
+  const [stats,setStats]=useState<Record<number,{goals:number;assists:number;points:number}>>({})
+  const [saving,setSaving]=useState(false)
+
+  const submit=async(e:FormEvent)=>{
+    e.preventDefault();setSaving(true)
+    try{
+      if(match){
+        const resultStats=players.filter(p=>Object.prototype.hasOwnProperty.call(stats,p.id)).map(p=>({player_id:p.id,goals:stats[p.id]?.goals??0,assists:stats[p.id]?.assists??0,yellow_cards:0,red_cards:0,points_won:stats[p.id]?.points??0}))
+        await api(`/matches/${match.id}/result`,{method:'POST',body:JSON.stringify({home_score:Number(homeScore),away_score:Number(awayScore),sport_score:sportScore||null,mvp_player_id:mvp?Number(mvp):null,stats:resultStats})})
+      }else{
+        await api('/matches',{method:'POST',body:JSON.stringify({event_id:eventId?Number(eventId):null,round_name:round,home_team_id:home?Number(home):null,away_team_id:away?Number(away):null,status:'PROGRAMADO'})})
+      }
+      onSaved()
+    }catch(err){alert(err instanceof Error?err.message:'Error')}
+    finally{setSaving(false)}
+  }
+  const setStat=(id:number,field:'goals'|'assists'|'points',value:number)=>setStats(s=>({...s,[id]:{...{goals:0,assists:0,points:0},...s[id],[field]:Math.max(0,value)}}))
+  return <ModalShell title={match?'Registrar acta':'Nuevo partido'} subtitle={match?'Resultado, estadísticas y MVP':'Programa un encuentro'} onClose={onClose}><form onSubmit={submit} className="mt-6 space-y-5">
+    {!match&&<div className="grid gap-4 sm:grid-cols-2"><label className="field">Ronda<input required value={round} onChange={e=>setRound(e.target.value)}/></label><label className="field">Competición<select value={eventId} onChange={e=>setEventId(e.target.value)}><option value="">Partido suelto</option>{events.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select></label><label className="field">Local<select value={home} onChange={e=>setHome(e.target.value)}><option value="">Por definir</option>{teams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label><label className="field">Visitante<select value={away} onChange={e=>setAway(e.target.value)}><option value="">Por definir</option>{teams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label></div>}
+    {match&&<><div className="rounded-xl border border-white/[0.07] bg-black/10 p-4"><div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-center"><div><p className="mb-3 text-xs font-bold text-slate-500">LOCAL</p><b>{match.home_name??'Por definir'}</b></div><div className="flex items-center gap-2"><input aria-label="Marcador local" type="number" min="0" value={homeScore} onChange={e=>setHomeScore(e.target.value)} className="score-input"/><span className="text-slate-600">—</span><input aria-label="Marcador visitante" type="number" min="0" value={awayScore} onChange={e=>setAwayScore(e.target.value)} className="score-input"/></div><div><p className="mb-3 text-xs font-bold text-slate-500">VISITANTE</p><b>{match.away_name??'Por definir'}</b></div></div></div><div className="grid gap-4 sm:grid-cols-2"><label className="field">Marcador deportivo<input value={sportScore} onChange={e=>setSportScore(e.target.value)} placeholder="Ej. 6-3, 6-4"/></label><label className="field">Jugador MVP<select value={mvp} onChange={e=>setMvp(e.target.value)}><option value="">Seleccionar MVP</option>{players.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></div><div><p className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">Estadísticas individuales</p><div className="max-h-48 space-y-1 overflow-y-auto">{players.map(p=><div key={p.id} className="grid grid-cols-[1fr_58px_58px_58px] items-center gap-2 rounded-lg px-2 py-2 hover:bg-white/[0.025]"><span className="truncate text-sm font-semibold">{p.name}</span><label className="text-center text-[9px] text-slate-600">Goles<input type="number" min="0" value={stats[p.id]?.goals??0} onChange={e=>setStat(p.id,'goals',Number(e.target.value))} className="stat-input"/></label><label className="text-center text-[9px] text-slate-600">Asist.<input type="number" min="0" value={stats[p.id]?.assists??0} onChange={e=>setStat(p.id,'assists',Number(e.target.value))} className="stat-input"/></label><label className="text-center text-[9px] text-slate-600">Puntos<input type="number" min="0" value={stats[p.id]?.points??0} onChange={e=>setStat(p.id,'points',Number(e.target.value))} className="stat-input"/></label></div>)}</div></div></>}
+    <button disabled={saving} className="btn-primary w-full justify-center py-3">{saving?'Guardando...':match?'Guardar resultado y actualizar ELO':'Crear partido'}</button>
+  </form></ModalShell>
 }
