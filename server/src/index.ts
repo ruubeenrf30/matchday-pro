@@ -1,6 +1,7 @@
 import express from 'express'
 import cors from 'cors'
 import { z } from 'zod'
+import { createHash } from 'node:crypto'
 import { db, initializeDatabase } from './db.js'
 import { calculateStandings, generateAmericanRounds, generateRoundRobin, recordMatchResult } from './domain.js'
 
@@ -75,6 +76,7 @@ const backupId = z.number().int().positive()
 const backupSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string().datetime(),
+  revision: z.string().optional(),
   data: z.object({
     players: z.array(z.object({
       id:backupId, name:z.string().min(2).max(80), nickname:z.string().max(40).nullable(),
@@ -113,20 +115,36 @@ const backupSchema = z.object({
 }).strict()
 
 const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history'] as const
-app.get('/api/backup', (_req,res) => {
-  const data = Object.fromEntries(backupTables.map(table => [
+function readBackupData() {
+  return Object.fromEntries(backupTables.map(table => [
     table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
   ]))
-  res.json({ version:1, exportedAt:new Date().toISOString(), data })
+}
+
+function getBackupRevision() {
+  return createHash('sha256').update(JSON.stringify(readBackupData())).digest('hex')
+}
+
+app.get('/api/backup', (_req,res) => {
+  const data = readBackupData()
+  const revision = createHash('sha256').update(JSON.stringify(data)).digest('hex')
+  res.json({ version:1, exportedAt:new Date().toISOString(), revision, data })
 })
 
 app.post('/api/backup/import', (req,res) => {
-  const request = z.object({ confirmation:z.literal('RESTAURAR'), backup:backupSchema }).safeParse(req.body)
+  const request = z.object({
+    confirmation:z.literal('RESTAURAR'),
+    backup:backupSchema,
+    expectedRevision:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  }).safeParse(req.body)
   if (!request.success) {
     return res.status(400).json({ error:'Copia inválida o confirmación incorrecta', issues:request.error.issues })
   }
   const { data } = request.data.backup
   const restore = db.transaction(() => {
+    if (request.data.expectedRevision && getBackupRevision() !== request.data.expectedRevision) {
+      throw new Error('BACKUP_REVISION_CONFLICT')
+    }
     db.exec('DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
     const insertMany = (sql:string, rows:Array<Record<string,unknown>>) => {
       const statement = db.prepare(sql)
@@ -146,6 +164,9 @@ app.post('/api/backup/import', (req,res) => {
   try {
     restore()
   } catch (error) {
+    if (error instanceof Error && error.message === 'BACKUP_REVISION_CONFLICT') {
+      return res.status(409).json({ error:'El servidor cambió durante la sincronización. Vuelve a sincronizar para comparar los cambios.' })
+    }
     console.error('Database backup import failed:',error)
     return res.status(400).json({ error:'La copia contiene relaciones o identificadores incompatibles; no se modificaron los datos' })
   }

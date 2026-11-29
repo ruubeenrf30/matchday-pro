@@ -47,6 +47,19 @@ describe('REST integration', () => {
     expect(db.prepare('SELECT name FROM players WHERE id=1').get()).toEqual({ name:'Keep me' })
   })
 
+  it('rejects a sync snapshot when the server changed after it was read', async () => {
+    const snapshot = (await request(app).get('/api/backup').expect(200)).body
+    expect(snapshot.revision).toMatch(/^[a-f0-9]{64}$/)
+    db.prepare("INSERT INTO players (id,name,preferred_sport,elo) VALUES (1,'Concurrent change','PADEL',50)").run()
+
+    await request(app).post('/api/backup/import').send({
+      confirmation:'RESTAURAR',
+      expectedRevision:snapshot.revision,
+      backup:snapshot,
+    }).expect(409)
+    expect(db.prepare('SELECT name FROM players WHERE id=1').get()).toEqual({ name:'Concurrent change' })
+  })
+
   it('returns 400 and rolls back when valid-shaped data violates foreign keys', async () => {
     db.prepare("INSERT INTO players (id,name,preferred_sport,elo) VALUES (1,'Keep me','PADEL',50)").run()
     const backup = {

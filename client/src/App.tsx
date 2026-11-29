@@ -2,11 +2,20 @@ import { lazy, Suspense, useEffect, useRef, useState, type DragEvent, type FormE
 import {
   Activity, ArrowLeft, CalendarDays, Check, ChevronRight, CirclePlus,
   LayoutDashboard, Menu, RefreshCcw, Search, Shield, Trophy, Users,
-  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Upload,
+  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Upload, Pencil,
 } from 'lucide-react'
 import { balanceTeams } from './teamBalancer'
+import {
+  initializeAppData,
+  localApiRequest,
+  synchronizeLocalData,
+  type SyncConflictPlan,
+} from './localApi'
+import { getPendingSyncCount } from './localDb'
 
 const PlayerEloChart = lazy(() => import('./PlayerEloChart'))
+const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
+const API_LABEL = API_BASE === '/api' ? (import.meta.env.DEV ? 'http://localhost:3001 en desarrollo' : 'ruta configurada /api') : API_BASE
 
 type Sport = 'PADEL' | 'FUTBOL7'
 type Tab = 'Resumen' | 'Competiciones' | 'Equipo Balancer' | 'Jugadores' | 'Partidos' | 'Copia de seguridad'
@@ -21,15 +30,7 @@ type Team = { id: number; name: string; sport: Sport; member_count?: number; eve
 type Standing = { team_id: number; name: string; pj: number; pg: number; pe: number; pp: number; gf: number; gc: number; dif: number; puntos: number }
 type Dashboard = { players: number; events: number; matches: number; finished: number; recentEvents: EventRow[] }
 
-const api = async <T,>(path: string, options?: RequestInit): Promise<T> => {
-  const response = await fetch(`/api${path}`, { headers: { 'Content-Type': 'application/json' }, ...options })
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: 'Error de API' }))
-    throw new Error(body.error)
-  }
-  if (response.status === 204) return undefined as T
-  return response.json()
-}
+const api = <T,>(path: string, options?: RequestInit): Promise<T> => localApiRequest<T>(path,options)
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('Resumen')
@@ -44,7 +45,15 @@ export default function App() {
   const [selectedMatch, setSelectedMatch] = useState<Match | null>(null)
   const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null)
   const [cardMatch, setCardMatch] = useState<Match | null>(null)
+  const [editingPlayer, setEditingPlayer] = useState<Player | null>(null)
   const [error, setError] = useState('')
+  const [backendOnline, setBackendOnline] = useState(() => navigator.onLine)
+  const [storageReady, setStorageReady] = useState(false)
+  const [pendingSyncCount, setPendingSyncCount] = useState(0)
+  const [syncing, setSyncing] = useState(false)
+  const [syncPlan, setSyncPlan] = useState<SyncConflictPlan | null>(null)
+  const [syncChoices, setSyncChoices] = useState<Record<string,'local'|'remote'>>({})
+  const [syncFeedback, setSyncFeedback] = useState('')
 
   const load = async () => {
     try {
@@ -53,15 +62,111 @@ export default function App() {
         api<Match[]>('/matches'), api<Team[]>('/teams'),
       ])
       setDashboard(dash); setPlayers(playerRows); setEvents(eventRows); setMatches(matchRows); setTeams(teamRows); setError('')
-    } catch (err) { setError(err instanceof Error ? err.message : 'No se pudo conectar con la API') }
+    } catch (err) {
+      if (!navigator.onLine || err instanceof TypeError) setBackendOnline(false)
+      setError(err instanceof Error ? err.message : 'No se pudo conectar con la API')
+    }
   }
-  useEffect(() => { load() }, [])
+  useEffect(() => {
+    let active = true
+    const checkBackend = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/health`, { cache:'no-store' })
+        const contentType = response.headers.get('content-type') ?? ''
+        if (!response.ok || !contentType.includes('application/json')) {
+          if (active) setBackendOnline(false)
+          return
+        }
+        const health: unknown = await response.json()
+        if (active) setBackendOnline(typeof health === 'object' && health !== null && 'ok' in health && health.ok === true)
+      } catch {
+        if (active) setBackendOnline(false)
+      }
+    }
+    const refreshQueue = async () => {
+      const count = await getPendingSyncCount()
+      if (active) setPendingSyncCount(count)
+    }
+    const initialize = async () => {
+      try {
+        await initializeAppData(API_BASE)
+        if (!active) return
+        await Promise.all([load(),refreshQueue(),checkBackend()])
+        if (active) setStorageReady(true)
+      } catch (err) {
+        if (!active) return
+        setError(err instanceof Error ? `No se pudo abrir el almacén local: ${err.message}` : 'No se pudo abrir el almacén local')
+      }
+    }
+    const handleOffline = () => setBackendOnline(false)
+    const handleOnline = () => { void checkBackend() }
+    const handleLocalChange = () => { void refreshQueue(); void load() }
+    void initialize()
+    const interval = window.setInterval(checkBackend, 15000)
+    window.addEventListener('offline',handleOffline)
+    window.addEventListener('online',handleOnline)
+    window.addEventListener('matchday-local-change',handleLocalChange)
+    return () => {
+      active = false
+      window.clearInterval(interval)
+      window.removeEventListener('offline',handleOffline)
+      window.removeEventListener('online',handleOnline)
+      window.removeEventListener('matchday-local-change',handleLocalChange)
+    }
+  }, [])
+
+  const manualSync = async (choices?:Record<string,'local'|'remote'>) => {
+    setSyncing(true)
+    setSyncFeedback('')
+    try {
+      const result = await synchronizeLocalData(API_BASE,syncPlan ?? undefined,choices)
+      if (result.status === 'conflicts' && result.plan) {
+        setSyncPlan(result.plan)
+        setSyncChoices({})
+        setSyncFeedback('Hay cambios distintos en ambos dispositivos. Elige qué versión conservar para cada conflicto.')
+        return
+      }
+      setSyncPlan(null)
+      setSyncChoices({})
+      setSyncFeedback('Los datos locales y el servidor están sincronizados.')
+      setBackendOnline(true)
+      await Promise.all([load(),getPendingSyncCount().then(setPendingSyncCount)])
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'No se pudo sincronizar; tus datos locales siguen guardados.'
+      if (message.includes('El servidor cambió durante la sincronización')) {
+        setSyncPlan(null)
+        setSyncChoices({})
+      }
+      setSyncFeedback(message)
+      try {
+        const response = await fetch(`${API_BASE}/health`,{cache:'no-store',signal:AbortSignal.timeout(2000)})
+        if (!response.ok) setBackendOnline(false)
+      } catch { setBackendOnline(false) }
+    } finally { setSyncing(false) }
+  }
+
+  const syncLabel = syncing ? 'Sincronizando…' : syncPlan ? 'Conflictos por resolver'
+    : !backendOnline ? 'Local · Sin servidor'
+    : pendingSyncCount ? `${pendingSyncCount} cambios locales pendientes`
+    : 'Sincronizado'
 
   const nav: { name: Tab; icon: typeof LayoutDashboard }[] = [
     { name: 'Resumen', icon: LayoutDashboard }, { name: 'Competiciones', icon: Trophy },
     { name: 'Equipo Balancer', icon: Users }, { name: 'Jugadores', icon: Shield }, { name: 'Partidos', icon: Volleyball },
     { name: 'Copia de seguridad', icon: Upload },
   ]
+
+  if (!storageReady) {
+    return (
+      <div className="grid min-h-screen place-items-center bg-[#090b0f] px-5 text-slate-100">
+        <div className="text-center">
+          <div className="mx-auto mb-4 grid h-12 w-12 animate-pulse place-items-center rounded-xl bg-[#dfff73] text-[#10130b]"><Trophy size={22}/></div>
+          <p className="display font-extrabold">Preparando MatchDay Pro</p>
+          <p className="mt-2 text-sm text-slate-500">{error || 'Abriendo el almacén local…'}</p>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className="min-h-screen bg-[#090b0f] text-slate-100 lg:flex">
@@ -92,27 +197,33 @@ export default function App() {
             <div className="flex items-center gap-3"><button className="lg:hidden" onClick={() => setSidebar(true)}><Menu /></button><div className="relative hidden sm:block"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-600" size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar..." className="w-64 rounded-xl border border-white/[0.07] bg-white/[0.03] py-2.5 pl-10 pr-3 text-sm text-white outline-none focus:border-[#dfff73]/50"/></div></div>
             {tab === 'Competiciones' && <button onClick={()=>setModal('event')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nueva competición</span></button>}
             {tab === 'Jugadores' && <button onClick={()=>setModal('player')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo jugador</span></button>}
-            {tab === 'Equipo Balancer' && <div className="hidden rounded-full border border-white/[0.07] px-3 py-1.5 text-xs text-slate-400 sm:block">Balanceador inteligente</div>}
+            <div className={`hidden rounded-full border px-3 py-1.5 text-xs font-bold sm:block ${pendingSyncCount||!backendOnline?'border-amber-400/20 text-amber-200':'border-white/[0.07] text-slate-400'}`}>{storageReady?'IndexedDB · ':''}{syncLabel}</div>
             {tab === 'Partidos' && <button onClick={()=>setModal('match')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo partido</span></button>}
           </div>
         </header>
 
         <div className="mx-auto max-w-[1320px] p-5 lg:p-8">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3 text-xs">
+            <div className="flex items-center gap-2 text-slate-400"><Activity size={15} className={!backendOnline?'text-amber-300':'text-[#dfff73]'}/><span><b className={!backendOnline?'text-amber-200':'text-white'}>{syncLabel}</b> · Todos los cambios se guardan primero en este dispositivo. {!backendOnline&&`Servidor: ${API_LABEL}.`}</span></div>
+            <button disabled={syncing||!storageReady} onClick={()=>void manualSync()} className="flex min-h-10 items-center gap-2 rounded-lg border border-[#dfff73]/20 px-3 font-bold text-[#dfff73] hover:bg-[#dfff73]/[0.07] disabled:opacity-50"><RefreshCcw size={14} className={syncing?'animate-spin':''}/>{syncing?'Sincronizando…':'Sincronizar con servidor'}</button>
+          </div>
+          {syncFeedback&&<div role="status" className="mb-5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-xs text-slate-300">{syncFeedback}</div>}
           {error && <div className="mb-5 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-300">{error}</div>}
           {tab === 'Resumen' && <DashboardView dashboard={dashboard} events={events} matches={matches} setTab={setTab} openMatch={(m)=>{setSelectedMatch(m);setModal('match')}} />}
           {tab === 'Competiciones' && <CompetitionsView events={events.filter(e=>e.name.toLowerCase().includes(query.toLowerCase()))} players={players} onChanged={load} onCard={setCardMatch}/>}
           {tab === 'Equipo Balancer' && <TeamBalancer players={players} teams={teams} onChanged={load}/>}
-          {tab === 'Jugadores' && <PlayersView players={players.filter(p=>p.name.toLowerCase().includes(query.toLowerCase()))} onChanged={load} onOpen={(p)=>setSelectedPlayer(p)}/>}
+          {tab === 'Jugadores' && <PlayersView players={players.filter(p=>p.name.toLowerCase().includes(query.toLowerCase()))} onChanged={load} onOpen={(p)=>setSelectedPlayer(p)} onEdit={p=>{setEditingPlayer(p);setModal('player')}}/>}
           {tab === 'Partidos' && <MatchesView matches={matches.filter(m=>(m.home_name??'').toLowerCase().includes(query.toLowerCase())||(m.away_name??'').toLowerCase().includes(query.toLowerCase())||(m.event_name??'').toLowerCase().includes(query.toLowerCase()))} onOpen={(m)=>{setSelectedMatch(m);setModal('match')}} onCard={setCardMatch}/>}
           {tab === 'Copia de seguridad' && <BackupView onRestored={load}/>}
         </div>
       </main>
 
       {modal === 'event' && <EventModal onClose={()=>setModal(null)} onSaved={()=>{setModal(null);load()}}/>}
-      {modal === 'player' && <PlayerModal onClose={()=>setModal(null)} onSaved={()=>{setModal(null);load()}}/>}
+      {modal === 'player' && <PlayerModal player={editingPlayer} onClose={()=>{setModal(null);setEditingPlayer(null)}} onSaved={()=>{setModal(null);setEditingPlayer(null);load()}}/>}
       {modal === 'match' && <MatchModal match={selectedMatch} players={players} teams={teams} events={events} onClose={()=>{setModal(null);setSelectedMatch(null)}} onSaved={()=>{setModal(null);setSelectedMatch(null);load()}}/>}
       {selectedPlayer && <PlayerProfileModal player={selectedPlayer} onClose={()=>setSelectedPlayer(null)}/>}
       {cardMatch && <MatchCardModal match={cardMatch} onClose={()=>setCardMatch(null)}/>}
+      {syncPlan&&<SyncConflictModal plan={syncPlan} choices={syncChoices} onChoose={(key,choice)=>setSyncChoices(current=>({...current,[key]:choice}))} onApply={()=>void manualSync(syncChoices)} onClose={()=>{setSyncPlan(null);setSyncChoices({})}} busy={syncing}/>}
     </div>
   )
 }
@@ -163,7 +274,7 @@ function LeagueTable({ standings }: { standings:Standing[] }) {
 }
 
 function MatchList({ matches, onOpen, onCard }: { matches:Match[]; onOpen:(m:Match)=>void; onCard:(m:Match)=>void }) {
-  return <div className="card p-5"><h2 className="display mb-4 font-extrabold">Calendario</h2><div className="grid gap-2 md:grid-cols-2">{matches.map(m=><div key={m.id} className="flex items-center justify-between rounded-xl border border-white/[0.055] p-4"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name}</p><p className="mt-2 text-sm font-bold">{m.home_name??'Por definir'} <span className="text-slate-600">vs</span> {m.away_name??'Por definir'}</p></button>{m.status==='FINALIZADO'?<div className="ml-3 flex items-center gap-2"><b>{m.home_score}-{m.away_score}</b><button title="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-8 w-8 place-items-center rounded-lg text-[#dfff73] hover:bg-[#dfff73]/10"><Share2 size={15}/></button></div>:<span className="rounded-full bg-white/[0.05] px-2 py-1 text-[10px] text-slate-400">{m.status}</span>}</div>)}</div></div>
+  return <div className="card p-5"><h2 className="display mb-4 font-extrabold">Calendario</h2><div className="grid gap-2 md:grid-cols-2">{matches.map(m=><div key={m.id} className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-white/[0.055] p-4"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name}</p><p className="mt-2 text-sm font-bold">{m.home_name??'Por definir'} <span className="text-slate-600">vs</span> {m.away_name??'Por definir'}</p></button>{m.status==='FINALIZADO'?<div className="ml-auto flex shrink-0 items-center gap-2"><b>{m.home_score}-{m.away_score}</b><button title="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-9 w-9 shrink-0 place-items-center rounded-lg text-[#dfff73] hover:bg-[#dfff73]/10"><Share2 size={15}/></button></div>:<span className="status-dot shrink-0">{m.status}</span>}</div>)}</div></div>
 }
 
 function Bracket({ matches, onOpen }: { matches:Match[]; onOpen:(m:Match)=>void }) {
@@ -240,17 +351,17 @@ function TeamBalancer({ players, teams, onChanged }: { players:Player[]; teams:T
     <section><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-bold text-slate-500">EQUIPOS GENERADOS</p><p className="mt-1 text-sm text-slate-400">{groups.length?`${groups.length} equipos · Diferencia: ${Math.max(...groups.map(average))-Math.min(...groups.map(average))} ELO`:'Selecciona convocados y genera la distribución'}</p></div>{groups.length>0&&<button onClick={confirm} className="btn-primary"><Check size={16}/>Confirmar</button>}</div>{groups.length?<div className={`grid gap-4 ${groups.length===2?'md:grid-cols-2':groups.length<=4?'md:grid-cols-2 xl:grid-cols-4':'md:grid-cols-3'}`}>{groups.map((group,i)=><div key={i} onDragOver={e=>e.preventDefault()} onDrop={e=>onDrop(e,i)} className="min-h-[280px] rounded-2xl border border-white/[0.07] bg-white/[0.025] p-4"><div className="mb-4 flex items-center justify-between"><div><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Equipo {i+1}</p><p className="mt-1 text-xs text-slate-400">Media <b className="text-[#dfff73]">{average(group)}</b></p></div><div className="grid h-9 w-9 place-items-center rounded-lg bg-white/[0.05] text-xs font-bold">{group.length}</div></div><div className="space-y-2">{group.map((p,j)=><div key={p.id} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',`${j}:${i}`)} onClick={()=>clickCard(i,j)} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition ${selectedCard?.group===i&&selectedCard.index===j?'border-[#dfff73] bg-[#dfff73]/10':'border-white/[0.06] bg-[#0d1016] hover:border-white/[0.14]'}`}><GripVertical size={14} className="text-slate-700"/><div className="grid h-8 w-8 place-items-center rounded-full bg-slate-800 text-[10px] font-bold">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??(sport==='PADEL'?'Pádel':'Fútbol 7')}</p></div><b className="text-xs text-[#dfff73]">{p.elo}</b></div>)}</div></div>)}</div>:<div className="grid min-h-[320px] place-items-center rounded-2xl border border-dashed border-white/[0.08] text-center"><div><Users size={28} className="mx-auto mb-3 text-slate-700"/><p className="text-sm font-bold text-slate-400">Los equipos aparecerán aquí</p><p className="mt-1 text-xs text-slate-600">Puedes intercambiar jugadores por clic o arrastre</p></div></div>}</section></div></>
 }
 
-function PlayersView({ players,onChanged,onOpen }: { players:Player[];onChanged:()=>void;onOpen:(p:Player)=>void }) {
+function PlayersView({ players,onChanged,onOpen,onEdit }: { players:Player[];onChanged:()=>void;onOpen:(p:Player)=>void;onEdit:(p:Player)=>void }) {
   const remove=async(id:number)=>{if(confirm('¿Eliminar jugador?')){await api(`/players/${id}`,{method:'DELETE'});onChanged()}}
-  return <><PageTitle eyebrow="Plantilla" title="Jugadores" subtitle="ELO, deporte y posición preferida"/><div className="card overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead className="border-b border-white/[0.06] text-[10px] uppercase tracking-wider text-slate-600"><tr><th className="px-5 py-4">Jugador</th><th className="px-5 py-4">Deporte</th><th className="px-5 py-4">Posición / lado</th><th className="px-5 py-4 text-right">ELO</th><th className="px-5 py-4"></th></tr></thead><tbody>{players.map(p=><tr key={p.id} className="border-b border-white/[0.04] last:border-0"><td className="px-5 py-4"><button onClick={()=>onOpen(p)} className="flex items-center gap-3 text-left"><div className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] text-xs font-extrabold text-[#dfff73]">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div><b className="hover:text-[#dfff73]">{p.name}</b>{p.nickname&&<p className="text-xs text-slate-600">"{p.nickname}"</p>}</div></button></td><td className="px-5 py-4 text-sm">{p.preferred_sport==='PADEL'?'Pádel':'Fútbol 7'}</td><td className="px-5 py-4 text-sm text-slate-500">{p.position??'—'}</td><td className="px-5 py-4 text-right"><span className="rounded-lg bg-[#dfff73]/10 px-2.5 py-1.5 font-extrabold text-[#dfff73]">{p.elo}</span></td><td className="px-5 py-4 text-right"><button onClick={()=>remove(p.id)} className="text-slate-600 hover:text-red-400"><X size={16}/></button></td></tr>)}</tbody></table></div></>
+  return <><PageTitle eyebrow="Plantilla" title="Jugadores" subtitle="ELO, deporte y posición preferida"/><div className="card overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead className="border-b border-white/[0.06] text-[10px] uppercase tracking-wider text-slate-600"><tr><th className="px-5 py-4">Jugador</th><th className="px-5 py-4">Deporte</th><th className="px-5 py-4">Posición / lado</th><th className="px-5 py-4 text-right">ELO</th><th className="px-5 py-4"></th></tr></thead><tbody>{players.map(p=><tr key={p.id} className="border-b border-white/[0.04] last:border-0"><td className="px-5 py-4"><button onClick={()=>onOpen(p)} className="flex items-center gap-3 text-left"><div className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] text-xs font-extrabold text-[#dfff73]">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div><b className="hover:text-[#dfff73]">{p.name}</b>{p.nickname&&<p className="text-xs text-slate-600">"{p.nickname}"</p>}</div></button></td><td className="px-5 py-4 text-sm">{p.preferred_sport==='PADEL'?'Pádel':'Fútbol 7'}</td><td className="px-5 py-4 text-sm text-slate-500">{p.position??'—'}</td><td className="px-5 py-4 text-right"><span className="rounded-lg bg-[#dfff73]/10 px-2.5 py-1.5 font-extrabold text-[#dfff73]">{p.elo}</span></td><td className="px-5 py-4 text-right"><div className="flex justify-end gap-2"><button aria-label={`Editar ${p.name}`} onClick={()=>onEdit(p)} className="grid h-10 w-10 place-items-center rounded-lg text-slate-500 hover:bg-white/[0.06] hover:text-[#dfff73]"><Pencil size={16}/></button><button aria-label={`Eliminar ${p.name}`} onClick={()=>remove(p.id)} className="grid h-10 w-10 place-items-center rounded-lg text-slate-600 hover:bg-red-500/10 hover:text-red-400"><X size={16}/></button></div></td></tr>)}</tbody></table></div></>
 }
 
 function MatchesView({ matches,onOpen,onCard }: { matches:Match[];onOpen:(m:Match)=>void;onCard:(m:Match)=>void }) {
-  return <><PageTitle eyebrow="Calendario" title="Partidos" subtitle="Actas, resultados y estadísticas"/><div className="grid gap-3">{matches.map(m=><div key={m.id} className="card flex items-center justify-between p-5"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name} · {m.event_name??'Partido suelto'}</p><h3 className="mt-2 truncate font-bold">{m.home_name??'Por definir'} <span className="mx-2 text-slate-600">vs</span> {m.away_name??'Por definir'}</h3></button><div className="ml-4 flex items-center gap-3">{m.status==='FINALIZADO'?<><b className="text-xl">{m.home_score}-{m.away_score}</b><button title="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-9 w-9 place-items-center rounded-lg border border-[#dfff73]/15 bg-[#dfff73]/10 text-[#dfff73]"><Share2 size={16}/></button></>:<span className="status-dot">{m.status}</span>}</div></div>)}</div></>
+  return <><PageTitle eyebrow="Calendario" title="Partidos" subtitle="Actas, resultados y estadísticas"/><div className="grid min-w-0 gap-3">{matches.map(m=><div key={m.id} className="card flex min-w-0 items-center justify-between gap-3 p-5"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name} · {m.event_name??'Partido suelto'}</p><h3 className="mt-2 truncate font-bold">{m.home_name??'Por definir'} <span className="mx-2 text-slate-600">vs</span> {m.away_name??'Visitante'}</h3></button><div className="ml-auto flex shrink-0 items-center gap-3">{m.status==='FINALIZADO'?<><b className="text-xl">{m.home_score}-{m.away_score}</b><button title="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-[#dfff73]/15 bg-[#dfff73]/10 text-[#dfff73]"><Share2 size={16}/></button></>:<span className="status-dot shrink-0">{m.status}</span>}</div></div>)}</div></>
 }
 
 function ModalShell({ title, subtitle, onClose, children }: { title:string;subtitle:string;onClose:()=>void;children:ReactNode }) {
-  return <div className="fixed inset-0 z-[60] grid place-items-center overflow-y-auto bg-black/70 p-3 backdrop-blur-sm" onMouseDown={onClose}><div onMouseDown={e=>e.stopPropagation()} className="my-4 w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#11141a] p-5 shadow-2xl sm:p-6"><div className="flex justify-between gap-4"><div><h2 className="display text-xl font-extrabold">{title}</h2><p className="mt-1 text-sm text-slate-500">{subtitle}</p></div><button onClick={onClose} className="h-fit text-slate-500 hover:text-white"><X size={20}/></button></div>{children}</div></div>
+  return <div className="modal-overlay fixed inset-0 z-[60] grid place-items-center overflow-y-auto bg-black/70 backdrop-blur-sm" onMouseDown={onClose}><div onMouseDown={e=>e.stopPropagation()} className="my-4 w-full max-w-2xl rounded-2xl border border-white/[0.08] bg-[#11141a] p-5 shadow-2xl sm:p-6"><div className="flex justify-between gap-4"><div><h2 className="display text-xl font-extrabold">{title}</h2><p className="mt-1 text-sm text-slate-500">{subtitle}</p></div><button onClick={onClose} className="modal-close shrink-0 text-slate-500 hover:text-white" aria-label="Cerrar"><X size={20}/></button></div>{children}</div></div>
 }
 
 function EventModal({ onClose,onSaved }: { onClose:()=>void;onSaved:()=>void }) {
@@ -259,10 +370,10 @@ function EventModal({ onClose,onSaved }: { onClose:()=>void;onSaved:()=>void }) 
   return <ModalShell title="Nueva competición" subtitle="Configura el formato de juego" onClose={onClose}><form onSubmit={submit} className="mt-6 space-y-4"><label className="field">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Ej. Copa Viernes"/></label><div className="grid gap-4 sm:grid-cols-2"><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Formato<select value={format} onChange={e=>setFormat(e.target.value)}><option value="LIGA">Liga</option><option value="ELIMINATORIA">Eliminatoria</option><option value="AMERICANO_PADEL" disabled={sport==='FUTBOL7'}>Americano Pádel</option></select></label></div><button disabled={saving} className="btn-primary w-full justify-center py-3">{saving?'Guardando...':'Crear competición'}</button></form></ModalShell>
 }
 
-function PlayerModal({ onClose,onSaved }: { onClose:()=>void;onSaved:()=>void }) {
-  const [name,setName]=useState('');const [nickname,setNickname]=useState('');const [sport,setSport]=useState<Sport>('PADEL');const [elo,setElo]=useState('75');const [position,setPosition]=useState('');const [saving,setSaving]=useState(false)
-  const submit=async(e:FormEvent)=>{e.preventDefault();setSaving(true);try{await api('/players',{method:'POST',body:JSON.stringify({name,nickname:nickname||null,preferred_sport:sport,elo:Number(elo),position:position||null})});onSaved()}catch(err){alert(err instanceof Error?err.message:'Error')}finally{setSaving(false)}}
-  return <ModalShell title="Nuevo jugador" subtitle="Añade un perfil a la plantilla" onClose={onClose}><form onSubmit={submit} className="mt-6 grid gap-4 sm:grid-cols-2"><label className="field sm:col-span-2">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Nombre completo"/></label><label className="field">Apodo<input value={nickname} onChange={e=>setNickname(e.target.value)} placeholder='Ej. "El Muralla"'/></label><label className="field">ELO<input type="number" min="1" max="100" value={elo} onChange={e=>setElo(e.target.value)}/></label><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Posición / lado<input value={position} onChange={e=>setPosition(e.target.value)} placeholder={sport==='PADEL'?'Drive / Revés':'Portero / Defensa / Medio / Delantero'}/></label><button disabled={saving} className="btn-primary sm:col-span-2 justify-center py-3">{saving?'Guardando...':'Crear jugador'}</button></form></ModalShell>
+function PlayerModal({ player,onClose,onSaved }: { player:Player|null;onClose:()=>void;onSaved:()=>void }) {
+  const [name,setName]=useState(player?.name??'');const [nickname,setNickname]=useState(player?.nickname??'');const [sport,setSport]=useState<Sport>(player?.preferred_sport??'PADEL');const [elo,setElo]=useState(String(player?.elo??75));const [position,setPosition]=useState(player?.position??'');const [saving,setSaving]=useState(false)
+  const submit=async(e:FormEvent)=>{e.preventDefault();setSaving(true);try{const payload={name,nickname:nickname||null,preferred_sport:sport,elo:Number(elo),position:position||null};await api(player?`/players/${player.id}`:'/players',{method:player?'PUT':'POST',body:JSON.stringify(payload)});onSaved()}catch(err){alert(err instanceof Error?err.message:'Error')}finally{setSaving(false)}}
+  return <ModalShell title={player?'Editar jugador':'Nuevo jugador'} subtitle={player?'Actualiza los datos de la plantilla':'Añade un perfil a la plantilla'} onClose={onClose}><form onSubmit={submit} className="mt-6 grid gap-4 sm:grid-cols-2"><label className="field sm:col-span-2">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Nombre completo"/></label><label className="field">Apodo<input value={nickname} onChange={e=>setNickname(e.target.value)} placeholder='Ej. "El Muralla"'/></label><label className="field">ELO<input type="number" min="1" max="100" value={elo} onChange={e=>setElo(e.target.value)}/></label><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Posición / lado<input value={position} onChange={e=>setPosition(e.target.value)} placeholder={sport==='PADEL'?'Drive / Revés':'Portero / Defensa / Medio / Delantero'}/></label><button disabled={saving} className="btn-primary sm:col-span-2 justify-center py-3">{saving?'Guardando...':player?'Guardar cambios':'Crear jugador'}</button></form></ModalShell>
 }
 
 function MatchModal({ match,players,teams,events,onClose,onSaved }: { match:Match|null;players:Player[];teams:Team[]|any[];events:EventRow[]|any[];onClose:()=>void;onSaved:()=>void }) {
@@ -375,13 +486,42 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
       try{await download()}catch{}
     }finally{setBusy(false)}
   }
+  const share=async()=>{
+    setBusy(true);setFeedback('')
+    try {
+      if (!navigator.share) {
+        setFeedback('Compartir no está disponible en este navegador; se ofrece la copia o descarga.')
+        await copy()
+        return
+      }
+      const {toBlob}=await import('html-to-image')
+      const blob=await toBlob(cardRef.current!,{width:1080,height:1350,pixelRatio:1,cacheBust:true,style:{transform:'none',transformOrigin:'top left'}})
+      if(!blob)throw new Error('No se pudo generar la imagen')
+      const file=new File([blob],`matchday-${match.id}.png`,{type:'image/png'})
+      const shareData={files:[file],title:'MatchDay Pro',text:`${match.home_name??'Local'} ${match.home_score} — ${match.away_score} ${match.away_name??'Visitante'}`}
+      if(navigator.canShare&&!navigator.canShare({files:[file]})){
+        setFeedback('Este navegador no admite compartir imágenes directamente; prueba copiar o descargar.')
+        await copy()
+        return
+      }
+      await navigator.share(shareData)
+      setFeedback('Tarjeta compartida correctamente.')
+    } catch(err) {
+      if(err instanceof DOMException&&err.name==='AbortError') {
+        setFeedback('Compartir cancelado.')
+      } else {
+        setFeedback('No se pudo compartir directamente; descargando la tarjeta.')
+        await download()
+      }
+    } finally {setBusy(false)}
+  }
 
   const dateValue=match.played_at??match.created_at
   const date=new Date(dateValue??Date.now()).toLocaleDateString('es-ES',{day:'2-digit',month:'long',year:'numeric'})
   return <ModalShell title="Compartir Match Card" subtitle="Formato vertical 1080 × 1350 px" onClose={onClose}>
     <div className="mt-5 grid gap-5 lg:grid-cols-[346px_1fr]">
-      <div className="mx-auto h-[433px] w-[346px] overflow-hidden rounded-xl border border-white/[0.08]">
-        <div ref={cardRef} style={{width:1080,height:1350,transform:'scale(.32)',transformOrigin:'top left'}} className="relative overflow-hidden bg-[#0a0d12] text-white" >
+      <div className="match-card-preview mx-auto overflow-hidden rounded-xl border border-white/[0.08]">
+        <div ref={cardRef} style={{width:1080,height:1350}} className="match-card-canvas relative overflow-hidden bg-[#0a0d12] text-white" >
           <div className="absolute inset-0" style={{background:'radial-gradient(circle at 78% 18%,rgba(223,255,115,.18),transparent 22%),linear-gradient(145deg,#171b22 0%,#090b0f 68%)'}}/>
           <div className="absolute left-0 top-0 h-[18px] w-full bg-[#dfff73]"/>
           <div className="relative px-[78px] pt-[98px]">
@@ -393,7 +533,46 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
           </div>
         </div>
       </div>
-      <div className="flex flex-col justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-slate-600">Vista previa</p><p className="mt-2 text-sm text-slate-400">La imagen incluye el marcador, evento, MVP y destacados registrados.</p></div><div className="mt-5 space-y-3">{feedback&&<div className="rounded-xl border border-[#dfff73]/15 bg-[#dfff73]/5 px-4 py-3 text-xs font-bold text-[#dfff73]">{feedback}</div>}<button disabled={busy} onClick={download} className="btn-primary w-full justify-center py-3"><Download size={17}/>Descargar PNG</button><button disabled={busy} onClick={copy} className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] py-3 text-sm font-bold hover:bg-white/[0.06]"><Copy size={17}/>Copiar al portapapeles</button></div></div>
+      <div className="flex flex-col justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-slate-600">Vista previa</p><p className="mt-2 text-sm text-slate-400">La imagen incluye el marcador, evento, MVP y destacados registrados.</p></div><div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1">{feedback&&<div role="status" className="rounded-xl border border-[#dfff73]/15 bg-[#dfff73]/5 px-4 py-3 text-xs font-bold text-[#dfff73] sm:col-span-2 lg:col-span-1">{feedback}</div>}<button disabled={busy} onClick={share} className="btn-primary w-full justify-center py-3"><Share2 size={17}/>Compartir imagen</button><button disabled={busy} onClick={download} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] py-3 text-sm font-bold hover:bg-white/[0.06]"><Download size={17}/>Descargar PNG</button><button disabled={busy} onClick={copy} className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] py-3 text-sm font-bold hover:bg-white/[0.06] sm:col-span-2 lg:col-span-1"><Copy size={17}/>Copiar al portapapeles</button></div></div>
+    </div>
+  </ModalShell>
+}
+
+function SyncConflictModal({ plan,choices,onChoose,onApply,onClose,busy }: {
+  plan:SyncConflictPlan
+  choices:Record<string,'local'|'remote'>
+  onChoose:(key:string,choice:'local'|'remote')=>void
+  onApply:()=>void
+  onClose:()=>void
+  busy:boolean
+}) {
+  const describe = (value:unknown) => {
+    if (value === null) return 'Eliminado en este dispositivo'
+    if (!value || typeof value !== 'object') return String(value)
+    const row=value as Record<string,unknown>
+    if ('name' in row) return `${row.name}${'elo' in row?` · ELO ${row.elo}`:''}${'status' in row?` · ${row.status}`:''}`
+    if ('home_score' in row) return `${row.round_name} · ${row.home_score}–${row.away_score} · ${row.status}`
+    if ('match_id' in row) return `Partido ${row.match_id} · ${JSON.stringify(row)}`
+    return JSON.stringify(row)
+  }
+  const resolved=plan.conflicts.filter(conflict=>choices[`${conflict.table}:${conflict.key}`]).length
+  return <ModalShell title="Resolver conflictos" subtitle="Los datos no se sobrescribirán hasta que confirmes esta selección." onClose={onClose}>
+    <div className="mt-4 rounded-xl border border-amber-400/15 bg-amber-400/[0.05] p-3 text-xs leading-5 text-amber-100">Hay {plan.conflicts.length} registro(s) modificados tanto aquí como en el servidor. Elige qué versión conservar para cada uno.</div>
+    <div className="mt-4 max-h-[52vh] space-y-3 overflow-y-auto pr-1">
+      {plan.conflicts.map(conflict=>{
+        const key=`${conflict.table}:${conflict.key}`
+        const choice=choices[key]
+        return <section key={key} className="rounded-xl border border-white/[0.08] bg-black/10 p-4">
+          <div className="mb-3 flex items-center justify-between gap-3"><h3 className="truncate text-sm font-bold">{conflict.label}</h3><span className="shrink-0 text-[10px] uppercase text-slate-500">{conflict.table.replace(/_/g,' ')}</span></div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {(['local','remote'] as const).map(side=><button key={side} aria-pressed={choice===side} onClick={()=>onChoose(key,side)} className={`min-h-16 rounded-lg border p-3 text-left ${choice===side?'border-[#dfff73]/40 bg-[#dfff73]/[0.07]':'border-white/[0.07] bg-white/[0.02]'}`}><span className="block text-[10px] font-black uppercase tracking-wide text-[#dfff73]">{side==='local'?'Este dispositivo':'Servidor'}</span><span className="mt-1 block break-words text-xs text-slate-300">{describe(conflict[side])}</span></button>)}
+          </div>
+        </section>
+      })}
+    </div>
+    <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+      <p className="text-xs text-slate-500">{resolved} / {plan.conflicts.length} resueltos</p>
+      <button disabled={busy||resolved!==plan.conflicts.length} onClick={onApply} className="btn-primary justify-center">{busy?'Sincronizando…':'Aplicar selección y sincronizar'}</button>
     </div>
   </ModalShell>
 }

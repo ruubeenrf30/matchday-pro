@@ -25,6 +25,16 @@ npm run dev
 
 La API crea el esquema al arrancar. La base persiste entre reinicios y no se versiona en Git. `npm run seed` reemplaza los datos locales por los datos de demostración.
 
+## PWA y modo Offline-First
+
+En producción, `npm run build -w client` genera el manifiesto y el service worker. Sirve `client/dist` desde HTTPS (localhost también se considera seguro) para poder instalar la app desde el navegador. La PWA precarga los recursos estáticos y mantiene en IndexedDB los datos de la aplicación: jugadores, competiciones, equipos, partidos, actas, estadísticas, historial ELO y una cola de sincronización.
+
+El cliente intenta inicializar IndexedDB con una copia del servidor; si no está disponible, crea datos de demostración locales. Desde ese momento, las operaciones de gestión y los algoritmos funcionan en el dispositivo sin requerir el backend. Los cambios se guardan primero localmente. La interfaz indica si está en modo local, tiene cambios pendientes o está sincronizada; usa **Sincronizar con servidor** cuando quieras publicar los cambios. Las diferencias entre el dispositivo y el servidor se muestran para elegir qué versión conservar. La sincronización compara una revisión del servidor antes de reemplazar la copia completa, evitando sobrescribir cambios remotos concurrentes.
+
+Los datos locales persisten en el navegador y no se comparten automáticamente entre dispositivos; exporta una copia JSON para trasladarlos o respaldarlos. La comprobación de conexión se realiza contra `GET /api/health`.
+
+Por defecto, el cliente usa `/api` y el proxy local lo dirige a `http://localhost:3001`. Para apuntar a otra API, crea `client/.env` a partir de `client/.env.example` y configura, por ejemplo, `VITE_API_URL=https://matchday.example.com/api`; reinicia Vite después de cambiarlo. Las tarjetas ofrecen compartir PNG mediante Web Share en navegadores compatibles y, si no, descargar o copiar la imagen.
+
 ## Comandos
 
 ```bash
@@ -41,6 +51,9 @@ npm start          # arranca la API compilada
 ```text
 client/                 React + TypeScript + Vite + Tailwind
   src/App.tsx            Vistas, flujos y componentes de la interfaz
+  src/localDb.ts         IndexedDB con Dexie, bootstrap y estado de sincronización
+  src/localApi.ts        API local, operaciones Offline-First y reconciliación
+  src/localDomain.ts     Calendarios, americano, clasificación, perfil y ELO
   src/teamBalancer.ts    Balanceo de plantilla por ELO y posiciones
   src/teamBalancer.test.ts
 server/
