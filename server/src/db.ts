@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url'
 
 const dataDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../data')
 fs.mkdirSync(dataDir, { recursive: true })
-export const db = new Database(path.join(dataDir, 'matchday.db'))
+const databasePath = process.env.MATCHDAY_DB_PATH ?? path.join(dataDir, 'matchday.db')
+export const db = new Database(databasePath)
 db.pragma('journal_mode = WAL')
 db.pragma('foreign_keys = ON')
 
-export function initializeDatabase() {
-  db.exec(`
+export function initializeDatabase(database: Database.Database = db) {
+  database.exec(`
     CREATE TABLE IF NOT EXISTS players (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -82,6 +83,18 @@ export function initializeDatabase() {
       UNIQUE(match_id, player_id),
       FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE,
       FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS elo_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      player_id INTEGER NOT NULL,
+      match_id INTEGER NOT NULL,
+      elo_before INTEGER NOT NULL CHECK(elo_before BETWEEN 1 AND 100),
+      elo_after INTEGER NOT NULL CHECK(elo_after BETWEEN 1 AND 100),
+      delta INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(player_id, match_id),
+      FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE CASCADE,
+      FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE
     );
   `)
 }

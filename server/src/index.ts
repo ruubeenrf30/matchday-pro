@@ -1,13 +1,13 @@
 import express from 'express'
 import cors from 'cors'
-import path from 'node:path'
 import { z } from 'zod'
 import { db, initializeDatabase } from './db.js'
+import { calculateStandings, generateAmericanRounds, generateRoundRobin, recordMatchResult } from './domain.js'
 
 initializeDatabase()
-const app = express()
+export const app = express()
 app.use(cors())
-app.use(express.json())
+app.use(express.json({ limit: '50mb' }))
 
 const sport = z.enum(['PADEL', 'FUTBOL7'])
 const statusEvent = z.enum(['ACTIVO', 'FINALIZADO', 'BORRADOR'])
@@ -71,13 +71,94 @@ function validate<T extends z.ZodType>(schema: T) {
 
 app.get('/api/health', (_req, res) => res.json({ ok: true }))
 
+const backupId = z.number().int().positive()
+const backupSchema = z.object({
+  version: z.literal(1),
+  exportedAt: z.string().datetime(),
+  data: z.object({
+    players: z.array(z.object({
+      id:backupId, name:z.string().min(2).max(80), nickname:z.string().max(40).nullable(),
+      preferred_sport:sport, elo:z.number().int().min(1).max(100), position:z.string().max(40).nullable(),
+      created_at:z.string().optional(),
+    }).strict()).max(50000),
+    events: z.array(z.object({
+      id:backupId, name:z.string().min(2).max(100), sport, format:z.enum(['LIGA','ELIMINATORIA','AMERICANO_PADEL']),
+      status:statusEvent, created_at:z.string().optional(),
+    }).strict()).max(50000),
+    teams: z.array(z.object({
+      id:backupId, event_id:backupId.nullable(), name:z.string().min(2).max(100), sport,
+      created_at:z.string().optional(),
+    }).strict()).max(100000),
+    team_members: z.array(z.object({ team_id:backupId, player_id:backupId }).strict()).max(200000),
+    event_participants: z.array(z.object({
+      event_id:backupId, team_id:backupId.nullable(), player_id:backupId.nullable(),
+    }).strict().refine(row => (row.team_id === null) !== (row.player_id === null), 'Debe indicar equipo o jugador')).max(200000),
+    matches: z.array(z.object({
+      id:backupId, event_id:backupId.nullable(), round_name:z.string().min(1).max(80),
+      home_team_id:backupId.nullable(), away_team_id:backupId.nullable(), home_score:z.number().int().min(0),
+      away_score:z.number().int().min(0), sport_score:z.string().max(200).nullable(),
+      status:statusMatch, mvp_player_id:backupId.nullable(), played_at:z.string().nullable(),
+      created_at:z.string().optional(),
+    }).strict()).max(200000),
+    match_stats: z.array(z.object({
+      id:backupId, match_id:backupId, player_id:backupId, goals:z.number().int().min(0),
+      assists:z.number().int().min(0), yellow_cards:z.number().int().min(0).max(2),
+      red_cards:z.number().int().min(0).max(1), points_won:z.number().int().min(0),
+    }).strict()).max(500000),
+    elo_history: z.array(z.object({
+      id:backupId, player_id:backupId, match_id:backupId, elo_before:z.number().int().min(1).max(100),
+      elo_after:z.number().int().min(1).max(100), delta:z.number().int(), created_at:z.string().optional(),
+    }).strict()).max(500000),
+  }).strict(),
+}).strict()
+
+const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history'] as const
+app.get('/api/backup', (_req,res) => {
+  const data = Object.fromEntries(backupTables.map(table => [
+    table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+  ]))
+  res.json({ version:1, exportedAt:new Date().toISOString(), data })
+})
+
+app.post('/api/backup/import', (req,res) => {
+  const request = z.object({ confirmation:z.literal('RESTAURAR'), backup:backupSchema }).safeParse(req.body)
+  if (!request.success) {
+    return res.status(400).json({ error:'Copia inválida o confirmación incorrecta', issues:request.error.issues })
+  }
+  const { data } = request.data.backup
+  const restore = db.transaction(() => {
+    db.exec('DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
+    const insertMany = (sql:string, rows:Array<Record<string,unknown>>) => {
+      const statement = db.prepare(sql)
+      for (const row of rows) statement.run(row)
+    }
+    insertMany('INSERT INTO players (id,name,nickname,preferred_sport,elo,position,created_at) VALUES (@id,@name,@nickname,@preferred_sport,@elo,@position,COALESCE(@created_at,datetime(\'now\')))', data.players)
+    insertMany('INSERT INTO events (id,name,sport,format,status,created_at) VALUES (@id,@name,@sport,@format,@status,COALESCE(@created_at,datetime(\'now\')))', data.events)
+    insertMany('INSERT INTO teams (id,event_id,name,sport,created_at) VALUES (@id,@event_id,@name,@sport,COALESCE(@created_at,datetime(\'now\')))', data.teams)
+    insertMany('INSERT INTO team_members (team_id,player_id) VALUES (@team_id,@player_id)', data.team_members)
+    insertMany('INSERT INTO event_participants (event_id,team_id,player_id) VALUES (@event_id,@team_id,@player_id)', data.event_participants)
+    insertMany(`INSERT INTO matches (id,event_id,round_name,home_team_id,away_team_id,home_score,away_score,sport_score,status,mvp_player_id,played_at,created_at)
+      VALUES (@id,@event_id,@round_name,@home_team_id,@away_team_id,@home_score,@away_score,@sport_score,@status,@mvp_player_id,@played_at,COALESCE(@created_at,datetime('now')))`, data.matches)
+    insertMany('INSERT INTO match_stats (id,match_id,player_id,goals,assists,yellow_cards,red_cards,points_won) VALUES (@id,@match_id,@player_id,@goals,@assists,@yellow_cards,@red_cards,@points_won)', data.match_stats)
+    insertMany(`INSERT INTO elo_history (id,player_id,match_id,elo_before,elo_after,delta,created_at)
+      VALUES (@id,@player_id,@match_id,@elo_before,@elo_after,@delta,COALESCE(@created_at,datetime('now')))`, data.elo_history)
+  })
+  try {
+    restore()
+  } catch (error) {
+    console.error('Database backup import failed:',error)
+    return res.status(400).json({ error:'La copia contiene relaciones o identificadores incompatibles; no se modificaron los datos' })
+  }
+  res.json({ ok:true, counts:Object.fromEntries(backupTables.map(table=>[table,data[table].length])) })
+})
+
 app.get('/api/dashboard', (_req, res) => {
   const players = (db.prepare('SELECT COUNT(*) AS count FROM players').get() as { count: number }).count
   const events = (db.prepare('SELECT COUNT(*) AS count FROM events').get() as { count: number }).count
   const matches = (db.prepare('SELECT COUNT(*) AS count FROM matches').get() as { count: number }).count
   const finished = (db.prepare("SELECT COUNT(*) AS count FROM matches WHERE status = 'FINALIZADO'").get() as { count: number }).count
   const recentEvents = db.prepare(`
-    SELECT e.*, (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id) AS team_count
+    SELECT e.*, (SELECT COUNT(*) FROM teams t WHERE t.event_id = e.id AND t.name NOT LIKE 'AUTO_AMERICANO_%') AS team_count
     FROM events e ORDER BY e.created_at DESC LIMIT 5
   `).all()
   res.json({ players, events, matches, finished, recentEvents })
@@ -104,7 +185,7 @@ app.delete('/api/players/:id', (req, res) => {
 
 app.get('/api/events', (_req, res) => {
   res.json(db.prepare(`
-    SELECT e.*, (SELECT COUNT(*) FROM teams t WHERE t.event_id=e.id) AS team_count,
+    SELECT e.*, (SELECT COUNT(*) FROM teams t WHERE t.event_id=e.id AND t.name NOT LIKE 'AUTO_AMERICANO_%') AS team_count,
     (SELECT COUNT(*) FROM matches m WHERE m.event_id=e.id) AS match_count
     FROM events e ORDER BY e.created_at DESC
   `).all())
@@ -115,10 +196,11 @@ app.get('/api/events/:id', (req, res) => {
   const teams = db.prepare(`
     SELECT t.*, json_group_array(json_object('id',p.id,'name',p.name,'nickname',p.nickname,'elo',p.elo))
     AS members FROM teams t LEFT JOIN team_members tm ON tm.team_id=t.id
-    LEFT JOIN players p ON p.id=tm.player_id WHERE t.event_id=? GROUP BY t.id
+    LEFT JOIN players p ON p.id=tm.player_id WHERE t.event_id=? AND t.name NOT LIKE 'AUTO_AMERICANO_%' GROUP BY t.id
   `).all(req.params.id)
   const matches = db.prepare(`
-    SELECT m.*, h.name AS home_name, a.name AS away_name
+    SELECT m.*, CASE WHEN h.name LIKE 'AUTO_AMERICANO_%' THEN substr(h.name,instr(h.name,' · ')+3) ELSE h.name END AS home_name,
+    CASE WHEN a.name LIKE 'AUTO_AMERICANO_%' THEN substr(a.name,instr(a.name,' · ')+3) ELSE a.name END AS away_name
     FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
     LEFT JOIN teams a ON a.id=m.away_team_id WHERE m.event_id=? ORDER BY m.id
   `).all(req.params.id)
@@ -143,7 +225,8 @@ app.delete('/api/events/:id', (req, res) => {
 app.get('/api/teams', (_req, res) => res.json(db.prepare(`
   SELECT t.*, e.name AS event_name, COUNT(tm.player_id) AS member_count
   FROM teams t LEFT JOIN events e ON e.id=t.event_id
-  LEFT JOIN team_members tm ON tm.team_id=t.id GROUP BY t.id ORDER BY t.id DESC
+  LEFT JOIN team_members tm ON tm.team_id=t.id WHERE t.name NOT LIKE 'AUTO_AMERICANO_%'
+  GROUP BY t.id ORDER BY t.id DESC
 `).all()))
 app.post('/api/teams', validate(teamSchema), (req, res) => {
   const insertTeam = db.transaction(() => {
@@ -165,12 +248,17 @@ app.delete('/api/teams/:id', (req, res) => {
 })
 
 app.get('/api/matches', (_req, res) => res.json(db.prepare(`
-  SELECT m.*, h.name AS home_name, a.name AS away_name, e.name AS event_name
+  SELECT m.*, CASE WHEN h.name LIKE 'AUTO_AMERICANO_%' THEN substr(h.name,instr(h.name,' · ')+3) ELSE h.name END AS home_name,
+  CASE WHEN a.name LIKE 'AUTO_AMERICANO_%' THEN substr(a.name,instr(a.name,' · ')+3) ELSE a.name END AS away_name,
+  e.name AS event_name, e.sport AS sport
   FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
   LEFT JOIN teams a ON a.id=m.away_team_id LEFT JOIN events e ON e.id=m.event_id
   ORDER BY m.id DESC
 `).all()))
 app.post('/api/matches', validate(matchSchema), (req, res) => {
+  if (req.body.status === 'FINALIZADO') {
+    return res.status(400).json({ error:'Registra los marcadores finalizados mediante /api/matches/:id/result' })
+  }
   const result = db.prepare(`
     INSERT INTO matches (event_id,round_name,home_team_id,away_team_id,home_score,away_score,sport_score,status,mvp_player_id,played_at)
     VALUES (@event_id,@round_name,@home_team_id,@away_team_id,@home_score,@away_score,@sport_score,@status,@mvp_player_id,@played_at)
@@ -185,6 +273,12 @@ app.post('/api/matches', validate(matchSchema), (req, res) => {
 })
 app.put('/api/matches/:id', validate(matchSchema), (req, res) => {
   const id = Number(req.params.id)
+  const current = db.prepare('SELECT status FROM matches WHERE id=?').get(id) as { status:string } | undefined
+  if (!current) return res.status(404).json({ error:'Partido no encontrado' })
+  if (current.status === 'FINALIZADO') return res.status(409).json({ error:'Un resultado finalizado no se puede editar' })
+  if (req.body.status === 'FINALIZADO') {
+    return res.status(400).json({ error:'Registra los marcadores finalizados mediante /api/matches/:id/result' })
+  }
   const result = db.prepare(`
     UPDATE matches SET event_id=@event_id,round_name=@round_name,home_team_id=@home_team_id,
     away_team_id=@away_team_id,home_score=@home_score,away_score=@away_score,sport_score=@sport_score,
@@ -196,7 +290,6 @@ app.put('/api/matches/:id', validate(matchSchema), (req, res) => {
     status: req.body.status ?? 'PROGRAMADO', mvp_player_id: req.body.mvp_player_id ?? null,
     played_at: req.body.played_at ?? null, id,
   })
-  if (!result.changes) return res.status(404).json({ error: 'Partido no encontrado' })
   res.json(db.prepare('SELECT * FROM matches WHERE id = ?').get(id))
 })
 app.delete('/api/matches/:id', (req, res) => {
@@ -260,10 +353,12 @@ app.get('/api/players/:id/profile', (req, res) => {
   let elo = currentElo - allDeltas.reduce((sum, delta) => sum + delta, 0)
   const history = matchesWithContext.map((match, index) => {
     elo = Math.max(1, Math.min(100, elo + allDeltas[index]))
+    const snapshot = db.prepare('SELECT elo_after FROM elo_history WHERE player_id=? AND match_id=?')
+      .get(playerId, match.id) as { elo_after:number } | undefined
     return {
       match: match.id,
       date: match.played_at ?? `Partido ${match.id}`,
-      elo,
+      elo: snapshot?.elo_after ?? elo,
       outcome: match.outcome,
       round: match.round_name,
     }
@@ -337,28 +432,44 @@ app.post('/api/events/:id/generate-fixtures', validate(generateFixturesSchema), 
     VALUES (?,?,?,?,?)
   `)
   if (event.format === 'LIGA') {
-    db.prepare('DELETE FROM matches WHERE event_id=?').run(eventId)
-    const list = [...teams]
-    if (list.length % 2) list.push({ id: -1, name: 'DESCANSO' })
-    for (let round = 0; round < list.length - 1; round++) {
-      for (let i = 0; i < list.length / 2; i++) {
-        const home = list[i]
-        const away = list[list.length - 1 - i]
-        if (home.id !== -1 && away.id !== -1) {
-          const result = insert.run(eventId, `Jornada ${round + 1}`, round % 2 ? away.id : home.id, round % 2 ? home.id : away.id, 'PROGRAMADO')
+    if (db.prepare('SELECT 1 FROM matches WHERE event_id=? LIMIT 1').get(eventId)) {
+      return res.status(409).json({ error: 'La competición ya tiene partidos; no se puede regenerar el calendario' })
+    }
+    const fixtures = generateRoundRobin(teams.map(team => team.id))
+    for (const fixture of fixtures) {
+      const result = insert.run(eventId, `Jornada ${fixture.round}`, fixture.home, fixture.away, 'PROGRAMADO')
+      fixtureIds.push(Number(result.lastInsertRowid))
+    }
+  } else if (event.format === 'AMERICANO_PADEL') {
+    const playerIds = (db.prepare(`
+      SELECT DISTINCT tm.player_id FROM team_members tm JOIN teams t ON t.id=tm.team_id
+      WHERE t.event_id=? ORDER BY tm.player_id
+    `).all(eventId) as Array<{ player_id:number }>).map(row => row.player_id)
+    let rounds
+    try { rounds = generateAmericanRounds(playerIds) }
+    catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Convocatoria americana inválida' }) }
+
+    const createSchedule = db.transaction(() => {
+      db.prepare("DELETE FROM matches WHERE event_id=? AND status='PROGRAMADO'").run(eventId)
+      db.prepare(`DELETE FROM teams WHERE event_id=? AND name LIKE 'AUTO_AMERICANO_%'
+        AND NOT EXISTS (SELECT 1 FROM matches m WHERE m.home_team_id=teams.id OR m.away_team_id=teams.id)`).run(eventId)
+      for (const round of rounds) {
+        for (const game of round.matches) {
+          const names = [game.home, game.away].map(pair => pair.map(id =>
+            (db.prepare('SELECT name FROM players WHERE id=?').get(id) as { name:string }).name,
+          ).join(' + '))
+          const homeId = Number(db.prepare('INSERT INTO teams (event_id,name,sport) VALUES (?,?,?)')
+            .run(eventId, `AUTO_AMERICANO_${round.round}_H · ${names[0]}`, 'PADEL').lastInsertRowid)
+          const awayId = Number(db.prepare('INSERT INTO teams (event_id,name,sport) VALUES (?,?,?)')
+            .run(eventId, `AUTO_AMERICANO_${round.round}_A · ${names[1]}`, 'PADEL').lastInsertRowid)
+          for (const playerId of game.home) db.prepare('INSERT INTO team_members (team_id,player_id) VALUES (?,?)').run(homeId, playerId)
+          for (const playerId of game.away) db.prepare('INSERT INTO team_members (team_id,player_id) VALUES (?,?)').run(awayId, playerId)
+          const result = insert.run(eventId, `Ronda ${round.round} · Pista ${game.court}`, homeId, awayId, 'PROGRAMADO')
           fixtureIds.push(Number(result.lastInsertRowid))
         }
       }
-      list.splice(1, 0, list.pop()!)
-    }
-  } else if (event.format === 'AMERICANO_PADEL') {
-    db.prepare("DELETE FROM matches WHERE event_id=? AND status='PROGRAMADO'").run(eventId)
-    for (let i = 0; i < teams.length - 1; i += 2) {
-      if (teams[i + 1]) {
-        const result = insert.run(eventId, `Ronda ${Math.floor(i / 2) + 1}`, teams[i].id, teams[i + 1].id, 'PROGRAMADO')
-        fixtureIds.push(Number(result.lastInsertRowid))
-      }
-    }
+    })
+    createSchedule()
   } else {
     db.prepare("DELETE FROM matches WHERE event_id=? AND status='PROGRAMADO'").run(eventId)
     for (let i = 0; i < teams.length; i += 2) {
@@ -370,7 +481,8 @@ app.post('/api/events/:id/generate-fixtures', validate(generateFixturesSchema), 
     }
   }
   res.json(db.prepare(`
-    SELECT m.*, h.name AS home_name, a.name AS away_name
+    SELECT m.*, CASE WHEN h.name LIKE 'AUTO_AMERICANO_%' THEN substr(h.name,instr(h.name,' · ')+3) ELSE h.name END AS home_name,
+    CASE WHEN a.name LIKE 'AUTO_AMERICANO_%' THEN substr(a.name,instr(a.name,' · ')+3) ELSE a.name END AS away_name
     FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
     LEFT JOIN teams a ON a.id=m.away_team_id WHERE m.id IN (${fixtureIds.map(() => '?').join(',')})
   `).all(...fixtureIds))
@@ -381,28 +493,32 @@ app.get('/api/events/:id/standings', (req, res) => {
   const event = db.prepare('SELECT sport FROM events WHERE id=?').get(eventId) as { sport: string } | undefined
   if (!event) return res.status(404).json({ error: 'Evento no encontrado' })
   const teams = db.prepare('SELECT id,name FROM teams WHERE event_id=?').all(eventId) as Array<{ id: number; name: string }>
-  const table = teams.map(team => ({ team_id: team.id, name: team.name, pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, dif: 0, puntos: 0 }))
-  const matches = db.prepare("SELECT * FROM matches WHERE event_id=? AND status='FINALIZADO'").all(eventId) as Array<{
-    home_team_id: number; away_team_id: number; home_score: number; away_score: number
-  }>
-  for (const match of matches) {
-    const home = table.find(row => row.team_id === match.home_team_id)
-    const away = table.find(row => row.team_id === match.away_team_id)
-    if (!home || !away) continue
-    home.pj++; away.pj++
-    home.gf += match.home_score; home.gc += match.away_score
-    away.gf += match.away_score; away.gc += match.home_score
-    if (match.home_score > match.away_score) {
-      home.pg++; away.pp++; home.puntos += 3
-    } else if (match.home_score < match.away_score) {
-      away.pg++; home.pp++; away.puntos += 3
-    } else {
-      home.pe++; away.pe++; home.puntos++; away.puntos++
-    }
-  }
-  for (const row of table) row.dif = row.gf - row.gc
-  table.sort((a, b) => b.puntos - a.puntos || b.dif - a.dif || b.gf - a.gf || a.name.localeCompare(b.name))
-  res.json(table)
+  const matches = db.prepare("SELECT * FROM matches WHERE event_id=? AND status='FINALIZADO'").all(eventId)
+  res.json(calculateStandings(teams, matches as Parameters<typeof calculateStandings>[1]))
+})
+
+app.get('/api/events/:id/individual-standings', (req,res) => {
+  const eventId = Number(req.params.id)
+  const event = db.prepare('SELECT format FROM events WHERE id=?').get(eventId) as { format:string } | undefined
+  if (!event) return res.status(404).json({ error:'Evento no encontrado' })
+  if (event.format !== 'AMERICANO_PADEL') return res.status(400).json({ error:'La clasificación individual solo aplica al americano de pádel' })
+  const standings = db.prepare(`
+    SELECT p.id AS player_id,p.name,
+      COALESCE((SELECT SUM(ms.points_won) FROM match_stats ms
+        JOIN matches m ON m.id=ms.match_id
+        WHERE ms.player_id=p.id AND m.event_id=? AND m.status='FINALIZADO'),0) AS points,
+      (SELECT COUNT(DISTINCT m.id) FROM matches m
+        WHERE m.event_id=? AND m.status='FINALIZADO' AND (
+          EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=m.home_team_id AND tm.player_id=p.id)
+          OR EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=m.away_team_id AND tm.player_id=p.id)
+        )) AS played
+    FROM players p WHERE EXISTS (
+      SELECT 1 FROM team_members tm JOIN teams t ON t.id=tm.team_id
+      WHERE t.event_id=? AND t.name NOT LIKE 'AUTO_AMERICANO_%' AND tm.player_id=p.id
+    )
+    ORDER BY points DESC,played DESC,p.name ASC
+  `).all(eventId,eventId,eventId)
+  res.json(standings)
 })
 
 const matchResultSchema = z.object({
@@ -422,41 +538,14 @@ const matchResultSchema = z.object({
 
 app.post('/api/matches/:id/result', validate(matchResultSchema), (req, res) => {
   const matchId = Number(req.params.id)
-  const match = db.prepare('SELECT * FROM matches WHERE id=?').get(matchId) as {
-    id: number; home_team_id: number | null; away_team_id: number | null
-  } | undefined
-  if (!match) return res.status(404).json({ error: 'Partido no encontrado' })
-
-  const save = db.transaction(() => {
-    db.prepare(`
-      UPDATE matches SET home_score=@home_score,away_score=@away_score,sport_score=@sport_score,
-      status='FINALIZADO',mvp_player_id=@mvp_player_id,played_at=datetime('now') WHERE id=@id
-    `).run({ ...req.body, sport_score: req.body.sport_score ?? null, mvp_player_id: req.body.mvp_player_id ?? null, id: matchId })
-
-    const upsert = db.prepare(`
-      INSERT INTO match_stats (match_id,player_id,goals,assists,yellow_cards,red_cards,points_won)
-      VALUES (@match_id,@player_id,@goals,@assists,@yellow_cards,@red_cards,@points_won)
-      ON CONFLICT(match_id,player_id) DO UPDATE SET goals=@goals,assists=@assists,
-      yellow_cards=@yellow_cards,red_cards=@red_cards,points_won=@points_won
-    `)
-    for (const stat of req.body.stats) {
-      upsert.run({ match_id: matchId, ...stat })
-    }
-
-    const adjustElo = db.prepare('UPDATE players SET elo=MAX(1,MIN(100,elo+?)) WHERE id=?')
-    const homePlayers = db.prepare(`
-      SELECT tm.player_id FROM team_members tm WHERE tm.team_id=?
-    `).all(match.home_team_id) as Array<{ player_id: number }>
-    const awayPlayers = db.prepare(`
-      SELECT tm.player_id FROM team_members tm WHERE tm.team_id=?
-    `).all(match.away_team_id) as Array<{ player_id: number }>
-    const homeDelta = req.body.home_score > req.body.away_score ? 3 : req.body.home_score < req.body.away_score ? -2 : 1
-    const awayDelta = req.body.away_score > req.body.home_score ? 3 : req.body.away_score < req.body.home_score ? -2 : 1
-    for (const player of homePlayers) adjustElo.run(homeDelta, player.player_id)
-    for (const player of awayPlayers) adjustElo.run(awayDelta, player.player_id)
-    if (req.body.mvp_player_id) adjustElo.run(5, req.body.mvp_player_id)
-  })
-  save()
+  let saved: unknown
+  try { saved = recordMatchResult(db, matchId, req.body) }
+  catch (error) {
+    const message = error instanceof Error ? error.message : 'No se pudo registrar el resultado'
+    const status = message === 'Partido no encontrado' ? 404
+      : message === 'El resultado ya fue registrado' ? 409 : 400
+    return res.status(status).json({ error:message })
+  }
   const matchEvent = db.prepare('SELECT event_id FROM matches WHERE id=?').get(matchId) as { event_id: number | null } | undefined
   if (matchEvent?.event_id) {
     const event = db.prepare('SELECT format FROM events WHERE id=?').get(matchEvent.event_id) as { format: string } | undefined
@@ -498,7 +587,7 @@ app.post('/api/matches/:id/result', validate(matchResultSchema), (req, res) => {
       }
     }
   }
-  res.json(db.prepare('SELECT * FROM matches WHERE id=?').get(matchId))
+  res.json(saved)
 })
 
 app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -506,5 +595,7 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
   res.status(500).json({ error: 'Error interno del servidor' })
 })
 
-const port = Number(process.env.PORT ?? 3001)
-app.listen(port, () => console.log(`MatchDay API listening on http://localhost:${port}`))
+if (process.env.NODE_ENV !== 'test') {
+  const port = Number(process.env.PORT ?? 3001)
+  app.listen(port, () => console.log(`MatchDay API listening on http://localhost:${port}`))
+}

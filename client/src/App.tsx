@@ -1,20 +1,21 @@
-import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from 'react'
 import {
   Activity, ArrowLeft, CalendarDays, Check, ChevronRight, CirclePlus,
   LayoutDashboard, Menu, RefreshCcw, Search, Shield, Trophy, Users,
-  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Target,
+  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Upload,
 } from 'lucide-react'
-import { toBlob, toPng } from 'html-to-image'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { balanceTeams } from './teamBalancer'
+
+const PlayerEloChart = lazy(() => import('./PlayerEloChart'))
 
 type Sport = 'PADEL' | 'FUTBOL7'
-type Tab = 'Resumen' | 'Competiciones' | 'Equipo Balancer' | 'Jugadores' | 'Partidos'
+type Tab = 'Resumen' | 'Competiciones' | 'Equipo Balancer' | 'Jugadores' | 'Partidos' | 'Copia de seguridad'
 type Player = { id: number; name: string; nickname?: string; preferred_sport: Sport; elo: number; position?: string }
 type EventRow = { id: number; name: string; sport: Sport; format: string; status: string; team_count: number; match_count: number }
 type Match = {
   id: number; event_id?: number; round_name: string; home_team_id?: number; away_team_id?: number;
   home_name?: string; away_name?: string; home_score: number; away_score: number; sport_score?: string;
-  status: string; event_name?: string; mvp_player_id?: number
+  status: string; event_name?: string; mvp_player_id?: number; sport?:Sport; played_at?:string|null; created_at?:string
 }
 type Team = { id: number; name: string; sport: Sport; member_count?: number; event_id?: number }
 type Standing = { team_id: number; name: string; pj: number; pg: number; pe: number; pp: number; gf: number; gc: number; dif: number; puntos: number }
@@ -59,6 +60,7 @@ export default function App() {
   const nav: { name: Tab; icon: typeof LayoutDashboard }[] = [
     { name: 'Resumen', icon: LayoutDashboard }, { name: 'Competiciones', icon: Trophy },
     { name: 'Equipo Balancer', icon: Users }, { name: 'Jugadores', icon: Shield }, { name: 'Partidos', icon: Volleyball },
+    { name: 'Copia de seguridad', icon: Upload },
   ]
 
   return (
@@ -102,6 +104,7 @@ export default function App() {
           {tab === 'Equipo Balancer' && <TeamBalancer players={players} teams={teams} onChanged={load}/>}
           {tab === 'Jugadores' && <PlayersView players={players.filter(p=>p.name.toLowerCase().includes(query.toLowerCase()))} onChanged={load} onOpen={(p)=>setSelectedPlayer(p)}/>}
           {tab === 'Partidos' && <MatchesView matches={matches.filter(m=>(m.home_name??'').toLowerCase().includes(query.toLowerCase())||(m.away_name??'').toLowerCase().includes(query.toLowerCase())||(m.event_name??'').toLowerCase().includes(query.toLowerCase()))} onOpen={(m)=>{setSelectedMatch(m);setModal('match')}} onCard={setCardMatch}/>}
+          {tab === 'Copia de seguridad' && <BackupView onRestored={load}/>}
         </div>
       </main>
 
@@ -146,11 +149,11 @@ function CompetitionsView({ events, players, onChanged, onCard }: { events:Event
 
 function CompetitionDetail({ event, detail, standings, players, loading, onBack, onGenerate, onRefresh, onChanged, onCard }: { event:any; detail:any; standings:Standing[]; players:Player[]; loading:boolean; onBack:()=>void; onGenerate:()=>Promise<void>; onRefresh:()=>Promise<void>; onChanged:()=>void; onCard:(m:Match)=>void }) {
   const [acta, setActa] = useState<Match|null>(null)
-  const matches:Match[]=detail.matches.map((m:any)=>({...m,home_name:m.home_name,away_name:m.away_name}))
+  const matches:Match[]=detail.matches.map((m:any)=>({...m,sport:event.sport,home_name:m.home_name,away_name:m.away_name}))
   return <><button onClick={onBack} className="mb-5 flex items-center gap-2 text-sm font-bold text-slate-500 hover:text-white"><ArrowLeft size={16}/>Todas las competiciones</button><div className="mb-6 flex flex-wrap items-end justify-between gap-4"><PageTitle eyebrow={`${event.sport==='PADEL'?'Pádel':'Fútbol 7'} · ${event.format.split('_').join(' ')}`} title={event.name}/><button onClick={onGenerate} disabled={loading} className="btn-primary"><RefreshCcw size={16}/>Generar calendario</button></div>
     {event.format==='LIGA' && <><LeagueTable standings={standings}/><MatchList matches={matches} onOpen={setActa} onCard={onCard}/></>}
     {event.format==='ELIMINATORIA' && <Bracket matches={matches} onOpen={setActa}/>}
-    {event.format==='AMERICANO_PADEL' && <Americano matches={matches} standings={standings} teams={detail.teams} players={players} onOpen={setActa}/>}
+    {event.format==='AMERICANO_PADEL' && <Americano eventId={event.id} matches={matches} onOpen={setActa}/>}
     {acta&&<MatchModal match={acta} players={players} teams={detail.teams} events={[event]} onClose={()=>setActa(null)} onSaved={()=>{setActa(null);onRefresh();onChanged()}}/>}
   </>
 }
@@ -169,9 +172,22 @@ function Bracket({ matches, onOpen }: { matches:Match[]; onOpen:(m:Match)=>void 
   return <div className="card overflow-x-auto p-6"><h2 className="display mb-6 font-extrabold">Cuadro eliminatorio</h2><div className="flex min-w-[760px] items-center gap-8">{columns.map((round,i)=><div key={i} className="flex min-w-[220px] flex-1 flex-col justify-around gap-8">{round.map((m:any,j)=><div key={j||i}>{typeof m==='object'&&m.id?<button onClick={()=>onOpen(m)} className="w-full rounded-xl border border-white/[0.08] bg-white/[0.025] p-4 text-left hover:border-[#dfff73]/30"><p className="mb-3 text-[10px] font-bold text-slate-600">{m.round_name}</p><div className="flex justify-between border-b border-white/[0.05] pb-2"><span>{m.home_name??'Por definir'}</span><b>{m.status==='FINALIZADO'?m.home_score:'-'}</b></div><div className="mt-2 flex justify-between"><span>{m.away_name??'Por definir'}</span><b>{m.status==='FINALIZADO'?m.away_score:'-'}</b></div></button>:<div className="h-20 rounded-xl border border-dashed border-white/[0.08] p-4 text-xs text-slate-600">{i===2?'Final':'Esperando clasificados'}</div>}</div>)}</div>)}</div></div>
 }
 
-function Americano({ matches, standings, teams, players, onOpen }: { matches:Match[]; standings:Standing[]; teams:any[]; players:Player[]; onOpen:(m:Match)=>void }) {
-  const rotation=matches.length?matches:Array.from({length:3},(_,i)=>({id:i,round_name:`Pista ${i+1}`,home_name:'Pareja A',away_name:'Pareja B',status:'PROGRAMADO',home_score:0,away_score:0}))
-  return <div className="grid gap-5 lg:grid-cols-[1fr_320px]"><div className="card p-5"><h2 className="display mb-4 font-extrabold">Rotación por pistas</h2><div className="grid gap-3 sm:grid-cols-2">{rotation.map((m:any,i)=><button key={m.id??i} onClick={()=>m.id<=0?undefined:onOpen(m)} className="rounded-xl border border-white/[0.07] p-4 text-left"><p className="text-xs text-slate-500">{m.round_name}</p><p className="mt-3 font-bold">{m.home_name??'Pareja A'} <span className="text-slate-600">vs</span> {m.away_name??'Pareja B'}</p></button>)}</div></div><div className="card p-5"><h2 className="display mb-4 font-extrabold">Puntos individuales</h2>{players.slice(0,8).map(p=><div key={p.id} className="flex items-center justify-between border-b border-white/[0.05] py-3 last:border-0"><span className="text-sm font-semibold">{p.name}</span><b className="text-[#dfff73]">{p.elo}</b></div>)}</div></div>
+type IndividualStanding={player_id:number;name:string;points:number;played:number}
+function Americano({ eventId,matches,onOpen }: { eventId:number;matches:Match[];onOpen:(m:Match)=>void }) {
+  const [ranking,setRanking]=useState<IndividualStanding[]>([])
+  const [loading,setLoading]=useState(true)
+  const completedKey=matches.filter(match=>match.status==='FINALIZADO').map(match=>match.id).join(',')
+  useEffect(()=>{
+    let active=true
+    setLoading(true)
+    api<IndividualStanding[]>(`/events/${eventId}/individual-standings`)
+      .then(rows=>{if(active)setRanking(rows)})
+      .catch(()=>{if(active)setRanking([])})
+      .finally(()=>{if(active)setLoading(false)})
+    return ()=>{active=false}
+  },[eventId,completedKey])
+  const rotation=matches.length?matches:Array.from({length:3},(_,i)=>({id:-i-1,round_name:`Pista ${i+1}`,home_name:'Pareja A',away_name:'Pareja B',status:'PROGRAMADO',home_score:0,away_score:0}))
+  return <div className="grid gap-5 lg:grid-cols-[1fr_320px]"><div className="card p-5"><h2 className="display mb-4 font-extrabold">Rotación por pistas</h2><div className="grid gap-3 sm:grid-cols-2">{rotation.map((m,i)=><button key={m.id??i} onClick={()=>m.id>0&&onOpen(m)} className="rounded-xl border border-white/[0.07] p-4 text-left"><p className="text-xs text-slate-500">{m.round_name}</p><p className="mt-3 font-bold">{m.home_name??'Pareja A'} <span className="text-slate-600">vs</span> {m.away_name??'Pareja B'}</p>{m.status==='FINALIZADO'&&<p className="mt-2 text-xs font-bold text-[#dfff73]">{m.home_score} — {m.away_score}</p>}</button>)}</div></div><div className="card p-5"><h2 className="display mb-4 font-extrabold">Puntos individuales</h2>{loading?<p className="text-xs text-slate-600">Cargando clasificación...</p>:ranking.length?ranking.map((p,i)=><div key={p.player_id} className="flex items-center justify-between border-b border-white/[0.05] py-3 last:border-0"><div className="flex items-center gap-3"><span className="w-5 text-xs font-bold text-slate-600">{i+1}</span><div><p className="text-sm font-semibold">{p.name}</p><p className="text-[10px] text-slate-600">{p.played} partidos</p></div></div><b className="text-[#dfff73]">{p.points}</b></div>):<p className="text-xs text-slate-600">Sin puntos registrados.</p>}</div></div>
 }
 
 function TeamBalancer({ players, teams, onChanged }: { players:Player[]; teams:Team[]; onChanged:()=>void }) {
@@ -186,20 +202,10 @@ function TeamBalancer({ players, teams, onChanged }: { players:Player[]; teams:T
 
   const generate=()=>{
     const pool=sportPlayers.filter(p=>selected.includes(p.id))
-    if(pool.length<teamCount) return
-    if(sport==='FUTBOL7') {
-      const keepers=pool.filter(p=>/portero/i.test(p.position??'')).sort((a,b)=>b.elo-a.elo)
-      const rest=pool.filter(p=>!/portero/i.test(p.position??'')).sort((a,b)=>b.elo-a.elo)
-      const result:Array<Player[]>=Array.from({length:teamCount},()=>[])
-      keepers.forEach((p,i)=>result[i%teamCount].push(p))
-      rest.forEach((p,i)=>result[i%teamCount].push(p))
-      setGroups(result)
-    } else {
-      const sorted=[...pool].sort((a,b)=>b.elo-a.elo)
-      const result:Array<Player[]>=Array.from({length:teamCount},()=>[])
-      sorted.forEach((p,i)=>result[i%teamCount].push(p))
-      setGroups(result)
-    }
+    const effectiveTeamCount=sport==='PADEL'?Math.floor(pool.length/2):teamCount
+    if(sport==='PADEL'&&(pool.length<4||pool.length%4!==0))return
+    if(pool.length<effectiveTeamCount) return
+    setGroups(balanceTeams(pool,effectiveTeamCount,sport))
   }
 
   const onDrop=(e:DragEvent,group:number)=>{
@@ -230,7 +236,7 @@ function TeamBalancer({ players, teams, onChanged }: { players:Player[]; teams:T
   }
   const average=(group:Player[])=>group.length?Math.round(group.reduce((sum,p)=>sum+p.elo,0)/group.length):0
 
-  return <><PageTitle eyebrow="Generador" title="Team Balancer" subtitle="Convocatoria equilibrada por nivel y posición"/><div className="grid gap-5 xl:grid-cols-[320px_1fr]"><aside className="card h-fit p-5"><div className="mb-5 flex rounded-xl bg-black/20 p-1">{(['FUTBOL7','PADEL'] as Sport[]).map(s=><button key={s} onClick={()=>setSport(s)} className={`flex-1 rounded-lg py-2 text-xs font-bold ${sport===s?'bg-[#dfff73] text-[#10130b]':'text-slate-500'}`}>{s==='FUTBOL7'?'Fútbol 7':'Pádel'}</button>)}</div><div className="mb-4 flex items-center justify-between"><span className="text-sm font-bold">Convocados</span><span className="text-xs text-slate-500">{selected.length} seleccionados</span></div><div className="max-h-[420px] space-y-1 overflow-y-auto pr-1">{sportPlayers.map(p=><button key={p.id} onClick={()=>setSelected(v=>v.includes(p.id)?v.filter(id=>id!==p.id):[...v,p.id])} className={`flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition ${selected.includes(p.id)?'bg-[#dfff73]/10':'hover:bg-white/[0.03]'}`}><span className={`grid h-5 w-5 place-items-center rounded-md border ${selected.includes(p.id)?'border-[#dfff73] bg-[#dfff73] text-[#10130b]':'border-slate-700'}`}>{selected.includes(p.id)&&<Check size={13}/>}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??'Sin posición'}</p></div><b className="text-xs text-slate-400">{p.elo}</b></button>)}</div><button onClick={generate} disabled={selected.length<teamCount} className="btn-primary mt-5 w-full justify-center"><Zap size={16}/>Generar equipos</button></aside>
+  return <><PageTitle eyebrow="Generador" title="Team Balancer" subtitle="Convocatoria equilibrada por nivel y posición"/><div className="grid gap-5 xl:grid-cols-[320px_1fr]"><aside className="card h-fit p-5"><div className="mb-5 flex rounded-xl bg-black/20 p-1">{(['FUTBOL7','PADEL'] as Sport[]).map(s=><button key={s} onClick={()=>setSport(s)} className={`flex-1 rounded-lg py-2 text-xs font-bold ${sport===s?'bg-[#dfff73] text-[#10130b]':'text-slate-500'}`}>{s==='FUTBOL7'?'Fútbol 7':'Pádel'}</button>)}</div>{sport==='FUTBOL7'?<label className="field mb-4">Número de equipos<select value={teamCount} onChange={e=>setTeamCount(Number(e.target.value))}><option value={2}>2 equipos</option><option value={3}>3 equipos</option><option value={4}>4 equipos</option></select></label>:<p className="mb-4 text-xs text-slate-500">Se formará una pareja por cada 2 convocados (4, 8 o 12 jugadores).</p>}<div className="mb-4 flex items-center justify-between"><span className="text-sm font-bold">Convocados</span><span className="text-xs text-slate-500">{selected.length} seleccionados</span></div><div className="max-h-[420px] space-y-1 overflow-y-auto pr-1">{sportPlayers.map(p=><button key={p.id} onClick={()=>setSelected(v=>v.includes(p.id)?v.filter(id=>id!==p.id):[...v,p.id])} className={`flex w-full items-center gap-3 rounded-xl px-2 py-2 text-left transition ${selected.includes(p.id)?'bg-[#dfff73]/10':'hover:bg-white/[0.03]'}`}><span className={`grid h-5 w-5 place-items-center rounded-md border ${selected.includes(p.id)?'border-[#dfff73] bg-[#dfff73] text-[#10130b]':'border-slate-700'}`}>{selected.includes(p.id)&&<Check size={13}/>}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??'Sin posición'}</p></div><b className="text-xs text-slate-400">{p.elo}</b></button>)}</div><button onClick={generate} disabled={sport==='PADEL'?(selected.length<4||selected.length%4!==0):selected.length<teamCount} className="btn-primary mt-5 w-full justify-center"><Zap size={16}/>Generar equipos</button></aside>
     <section><div className="mb-4 flex items-center justify-between"><div><p className="text-xs font-bold text-slate-500">EQUIPOS GENERADOS</p><p className="mt-1 text-sm text-slate-400">{groups.length?`${groups.length} equipos · Diferencia: ${Math.max(...groups.map(average))-Math.min(...groups.map(average))} ELO`:'Selecciona convocados y genera la distribución'}</p></div>{groups.length>0&&<button onClick={confirm} className="btn-primary"><Check size={16}/>Confirmar</button>}</div>{groups.length?<div className={`grid gap-4 ${groups.length===2?'md:grid-cols-2':groups.length<=4?'md:grid-cols-2 xl:grid-cols-4':'md:grid-cols-3'}`}>{groups.map((group,i)=><div key={i} onDragOver={e=>e.preventDefault()} onDrop={e=>onDrop(e,i)} className="min-h-[280px] rounded-2xl border border-white/[0.07] bg-white/[0.025] p-4"><div className="mb-4 flex items-center justify-between"><div><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">Equipo {i+1}</p><p className="mt-1 text-xs text-slate-400">Media <b className="text-[#dfff73]">{average(group)}</b></p></div><div className="grid h-9 w-9 place-items-center rounded-lg bg-white/[0.05] text-xs font-bold">{group.length}</div></div><div className="space-y-2">{group.map((p,j)=><div key={p.id} draggable onDragStart={e=>e.dataTransfer.setData('text/plain',`${j}:${i}`)} onClick={()=>clickCard(i,j)} className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition ${selectedCard?.group===i&&selectedCard.index===j?'border-[#dfff73] bg-[#dfff73]/10':'border-white/[0.06] bg-[#0d1016] hover:border-white/[0.14]'}`}><GripVertical size={14} className="text-slate-700"/><div className="grid h-8 w-8 place-items-center rounded-full bg-slate-800 text-[10px] font-bold">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{p.name}</p><p className="text-[10px] text-slate-500">{p.position??(sport==='PADEL'?'Pádel':'Fútbol 7')}</p></div><b className="text-xs text-[#dfff73]">{p.elo}</b></div>)}</div></div>)}</div>:<div className="grid min-h-[320px] place-items-center rounded-2xl border border-dashed border-white/[0.08] text-center"><div><Users size={28} className="mx-auto mb-3 text-slate-700"/><p className="text-sm font-bold text-slate-400">Los equipos aparecerán aquí</p><p className="mt-1 text-xs text-slate-600">Puedes intercambiar jugadores por clic o arrastre</p></div></div>}</section></div></>
 }
 
@@ -318,7 +324,7 @@ function PlayerProfileModal({ player,onClose }: { player:Player;onClose:()=>void
         <ProfileStat label="Posición" value={player.position??'—'} />
       </div>
       <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_260px]">
-        <div className="card p-4"><div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-extrabold">Evolución de ELO</h3><TrendingUp size={16} className="text-[#dfff73]"/></div>{data?.length?<div className="h-56"><ResponsiveContainer width="100%" height="100%"><AreaChart data={data}><defs><linearGradient id="elo" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#dfff73" stopOpacity={.35}/><stop offset="95%" stopColor="#dfff73" stopOpacity={0}/></linearGradient></defs><CartesianGrid stroke="rgba(255,255,255,.05)" vertical={false}/><XAxis dataKey="index" stroke="#64748b" tick={{fontSize:10}}/><YAxis domain={[1,100]} stroke="#64748b" tick={{fontSize:10}}/><Tooltip contentStyle={{background:'#11141a',border:'1px solid rgba(255,255,255,.08)',borderRadius:'10px',fontSize:'12px'}}/><Area type="monotone" dataKey="elo" stroke="#dfff73" strokeWidth={3} fill="url(#elo)"/></AreaChart></ResponsiveContainer></div>:<div className="grid h-56 place-items-center text-xs text-slate-600">Sin partidos suficientes para mostrar evolución</div>}</div>
+        <div className="card p-4"><div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-extrabold">Evolución de ELO</h3><TrendingUp size={16} className="text-[#dfff73]"/></div>{data?.length?<div className="h-56"><Suspense fallback={<div className="grid h-full place-items-center text-xs text-slate-600">Cargando gráfico...</div>}><PlayerEloChart data={data}/></Suspense></div>:<div className="grid h-56 place-items-center text-xs text-slate-600">Sin partidos suficientes para mostrar evolución</div>}</div>
         <div className="card p-4"><h3 className="mb-4 text-sm font-extrabold">Racha reciente</h3><div className="flex gap-2">{profile.summary.recent.length?profile.summary.recent.map((r,i)=><div key={i} className={`grid h-9 w-9 place-items-center rounded-lg text-xs font-black ${r==='W'?'bg-[#dfff73] text-[#10130b]':r==='L'?'bg-red-500/15 text-red-300':'bg-slate-500/15 text-slate-300'}`}>{r}</div>):<span className="text-xs text-slate-600">Sin encuentros</span>}</div><div className="mt-5 space-y-3 border-t border-white/[0.06] pt-4"><div><p className="text-[10px] font-bold uppercase text-slate-600">Mejor socio</p><p className="mt-1 text-sm font-bold">{profile.bestPartner?profile.bestPartner.name:'Sin datos'}</p>{profile.bestPartner&&<p className="text-xs text-[#dfff73]">{profile.bestPartner.rate}% victorias · {profile.bestPartner.matches} juntos</p>}</div><div><p className="text-[10px] font-bold uppercase text-slate-600">Bestia negra</p><p className="mt-1 text-sm font-bold">{profile.nemesis?profile.nemesis.name:'Sin datos'}</p>{profile.nemesis&&<p className="text-xs text-red-300">{profile.nemesis.rate}% derrotas · {profile.nemesis.matches} encuentros</p>}</div></div></div>
       </div>
     </div>:<div className="grid h-80 place-items-center text-sm text-slate-600">No hay estadísticas disponibles.</div>}
@@ -345,7 +351,7 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
     }).catch(()=>{})
   },[match])
 
-  const capture=async()=>{if(!cardRef.current)throw new Error('No se pudo preparar la tarjeta');return toPng(cardRef.current,{width:1080,height:1350,pixelRatio:1,cacheBust:true})}
+  const capture=async()=>{if(!cardRef.current)throw new Error('No se pudo preparar la tarjeta');const {toPng}=await import('html-to-image');return toPng(cardRef.current,{width:1080,height:1350,pixelRatio:1,cacheBust:true,style:{transform:'none',transformOrigin:'top left'}})}
   const download=async()=>{
     setBusy(true);setFeedback('')
     try{
@@ -359,7 +365,8 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
     setBusy(true);setFeedback('')
     try{
       if(!navigator.clipboard||!window.ClipboardItem){setFeedback('Tu navegador no permite copiar imágenes: se usará descarga directa');await download();return}
-      const blob=await toBlob(cardRef.current!,{width:1080,height:1350,pixelRatio:1,cacheBust:true})
+      const {toBlob}=await import('html-to-image')
+      const blob=await toBlob(cardRef.current!,{width:1080,height:1350,pixelRatio:1,cacheBust:true,style:{transform:'none',transformOrigin:'top left'}})
       if(!blob)throw new Error('Blob vacío')
       await navigator.clipboard.write([new ClipboardItem({'image/png':blob})])
       setFeedback('Imagen copiada al portapapeles')
@@ -369,7 +376,8 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
     }finally{setBusy(false)}
   }
 
-  const date=new Date().toLocaleDateString('es-ES',{day:'2-digit',month:'long',year:'numeric'})
+  const dateValue=match.played_at??match.created_at
+  const date=new Date(dateValue??Date.now()).toLocaleDateString('es-ES',{day:'2-digit',month:'long',year:'numeric'})
   return <ModalShell title="Compartir Match Card" subtitle="Formato vertical 1080 × 1350 px" onClose={onClose}>
     <div className="mt-5 grid gap-5 lg:grid-cols-[346px_1fr]">
       <div className="mx-auto h-[433px] w-[346px] overflow-hidden rounded-xl border border-white/[0.08]">
@@ -377,8 +385,8 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
           <div className="absolute inset-0" style={{background:'radial-gradient(circle at 78% 18%,rgba(223,255,115,.18),transparent 22%),linear-gradient(145deg,#171b22 0%,#090b0f 68%)'}}/>
           <div className="absolute left-0 top-0 h-[18px] w-full bg-[#dfff73]"/>
           <div className="relative px-[78px] pt-[98px]">
-            <div className="flex items-center justify-between"><div><p style={{fontSize:34}} className="font-black tracking-[.18em] text-[#dfff73]">MATCHDAY</p><p style={{fontSize:18}} className="mt-2 font-bold tracking-[.45em] text-slate-400">PRO</p></div><div className="rounded-full border border-white/10 px-8 py-5" style={{fontSize:22}}>{match.event_name??'PARTIDO FINAL'}</div></div>
-            <div className="mt-[130px] grid grid-cols-[1fr_210px_1fr] items-center text-center"><div><div className="mx-auto grid h-[210px] w-[210px] place-items-center rounded-[52px] bg-violet-400/10" style={{fontSize:82}}>H</div><p className="mt-8 font-black" style={{fontSize:39}}>{match.home_name??'Local'}</p></div><div><p className="font-black text-[#dfff73]" style={{fontSize:84}}>{match.home_score}<span className="mx-5 text-slate-600">—</span>{match.away_score}</p><p className="mt-5 font-bold text-slate-500" style={{fontSize:21}}>{match.sport_score??match.round_name}</p></div><div><div className="mx-auto grid h-[210px] w-[210px] place-items-center rounded-[52px] bg-sky-400/10" style={{fontSize:82}}>V</div><p className="mt-8 font-black" style={{fontSize:39}}>{match.away_name??'Visitante'}</p></div></div>
+            <div className="flex items-center justify-between"><div><p style={{fontSize:34}} className="font-black tracking-[.18em] text-[#dfff73]">MATCHDAY</p><p style={{fontSize:18}} className="mt-2 font-bold tracking-[.45em] text-slate-400">PRO</p></div><div className="text-right"><p className="font-black tracking-[.2em] text-[#dfff73]" style={{fontSize:19}}>{match.sport==='PADEL'?'PÁDEL':'FÚTBOL 7'}</p><p className="mt-2 rounded-full border border-white/10 px-8 py-4" style={{fontSize:22}}>{match.event_name??'PARTIDO FINAL'}</p></div></div>
+            <div className="mt-[130px] grid grid-cols-[1fr_210px_1fr] items-center text-center"><div><div className="mx-auto grid h-[210px] w-[210px] place-items-center rounded-[52px] bg-violet-400/10 font-black text-violet-200" style={{fontSize:82}}>{match.home_name?.trim().charAt(0).toUpperCase()??'H'}</div><p className="mt-8 font-black" style={{fontSize:39}}>{match.home_name??'Local'}</p></div><div><p className="font-black text-[#dfff73]" style={{fontSize:84}}>{match.home_score}<span className="mx-5 text-slate-600">—</span>{match.away_score}</p><p className="mt-5 font-bold text-slate-500" style={{fontSize:21}}>{match.sport_score??match.round_name}</p></div><div><div className="mx-auto grid h-[210px] w-[210px] place-items-center rounded-[52px] bg-sky-400/10 font-black text-sky-200" style={{fontSize:82}}>{match.away_name?.trim().charAt(0).toUpperCase()??'V'}</div><p className="mt-8 font-black" style={{fontSize:39}}>{match.away_name??'Visitante'}</p></div></div>
             <div className="mt-[115px] rounded-[38px] border border-white/[0.08] bg-white/[0.035] p-[42px]"><p className="font-bold tracking-[.28em] text-slate-500" style={{fontSize:20}}>DESTACADOS</p><div className="mt-8 grid grid-cols-3 gap-5">{highlights.length?highlights.map((h,i)=><div key={i} className="rounded-[24px] border border-white/[0.07] bg-black/20 p-7"><p style={{fontSize:24}} className="truncate font-black">{h.name}</p><p style={{fontSize:18}} className="mt-3 text-[#dfff73]">{h.goals>0?`${h.goals} goles`:h.points>0?`${h.points} puntos`:'Destacado'}</p></div>):[0,1,2].map(i=><div key={i} className="rounded-[24px] border border-white/[0.07] bg-black/20 p-7"><p style={{fontSize:24}} className="font-black">{i===0?'MVP':'Jugadores'}</p><p style={{fontSize:18}} className="mt-3 text-slate-500">Sin estadística</p></div>)}</div></div>
             <div className="mt-[48px] flex items-center justify-between rounded-[38px] bg-[#dfff73] px-[48px] py-[38px] text-[#10130b]"><div><p className="font-black tracking-[.12em]" style={{fontSize:18}}>JUGADOR DEL PARTIDO</p><p className="mt-2 font-black" style={{fontSize:42}}>{mvpName}</p></div><Trophy size={74}/></div>
             <p className="mt-[54px] text-center font-bold text-slate-600" style={{fontSize:19}}>{date} · {match.round_name}</p>
@@ -388,4 +396,66 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
       <div className="flex flex-col justify-between"><div><p className="text-xs font-bold uppercase tracking-wider text-slate-600">Vista previa</p><p className="mt-2 text-sm text-slate-400">La imagen incluye el marcador, evento, MVP y destacados registrados.</p></div><div className="mt-5 space-y-3">{feedback&&<div className="rounded-xl border border-[#dfff73]/15 bg-[#dfff73]/5 px-4 py-3 text-xs font-bold text-[#dfff73]">{feedback}</div>}<button disabled={busy} onClick={download} className="btn-primary w-full justify-center py-3"><Download size={17}/>Descargar PNG</button><button disabled={busy} onClick={copy} className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] py-3 text-sm font-bold hover:bg-white/[0.06]"><Copy size={17}/>Copiar al portapapeles</button></div></div>
     </div>
   </ModalShell>
+}
+
+function BackupView({ onRestored }: { onRestored:()=>void }) {
+  const fileInputRef=useRef<HTMLInputElement>(null)
+  const [backup,setBackup]=useState<any>(null)
+  const [fileName,setFileName]=useState('')
+  const [confirmation,setConfirmation]=useState('')
+  const [feedback,setFeedback]=useState('')
+  const [busy,setBusy]=useState(false)
+
+  const exportBackup=async()=>{
+    setBusy(true);setFeedback('')
+    try {
+      const backupData=await api<any>('/backup')
+      const file=new Blob([JSON.stringify(backupData,null,2)],{type:'application/json'})
+      const url=URL.createObjectURL(file)
+      const link=document.createElement('a')
+      link.href=url;link.download=`matchday-backup-${new Date().toISOString().slice(0,10)}.json`;link.click()
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000)
+      setFeedback('Copia JSON descargada correctamente.')
+    } catch(err) {
+      setFeedback(err instanceof Error?err.message:'No se pudo exportar la base de datos.')
+    } finally {setBusy(false)}
+  }
+
+  const selectFile=async(file:File|null)=>{
+    setBackup(null);setFileName('');setConfirmation('');setFeedback('')
+    if(!file)return
+    if(file.size>50*1024*1024){setFeedback('El archivo supera el límite de 50 MB.');return}
+    try {
+      const parsed=JSON.parse(await file.text())
+      const required=['players','events','teams','team_members','event_participants','matches','match_stats','elo_history']
+      if(parsed?.version!==1||!parsed.data||required.some(key=>!Array.isArray(parsed.data[key]))) {
+        throw new Error('El archivo no tiene el formato de copia MatchDay Pro v1.')
+      }
+      setBackup(parsed);setFileName(file.name)
+    } catch(err) {
+      setFeedback(err instanceof Error?err.message:'El archivo no contiene JSON válido.')
+    }
+  }
+
+  const restore=async()=>{
+    if(!backup||confirmation!=='RESTAURAR')return
+    setBusy(true);setFeedback('')
+    try {
+      const result=await api<{ok:boolean}>('/backup/import',{method:'POST',body:JSON.stringify({confirmation,backup})})
+      if(result.ok){setFeedback('Copia restaurada. La interfaz se actualizará con los datos importados.');setBackup(null);setFileName('');setConfirmation('');if(fileInputRef.current)fileInputRef.current.value='';onRestored()}
+    } catch(err) {
+      setFeedback(err instanceof Error?err.message:'No se pudo restaurar la copia.')
+    } finally {setBusy(false)}
+  }
+
+  const counts=backup?Object.entries(backup.data as Record<string,unknown[]>):[]
+  return <><PageTitle eyebrow="Herramientas" title="Copia de seguridad" subtitle="Exporta o restaura el estado completo de la aplicación"/>
+    <div className="grid gap-5 lg:grid-cols-2">
+      <section className="card p-5 sm:p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-[#dfff73]/10 text-[#dfff73]"><Download size={20}/></div><h2 className="display mt-5 text-lg font-extrabold">Exportar datos</h2><p className="mt-2 text-sm leading-6 text-slate-500">Descarga un JSON versionado con jugadores, competiciones, equipos, partidos, actas, estadísticas y el historial de ELO.</p><button disabled={busy} onClick={exportBackup} className="btn-primary mt-5"><Download size={16}/>Descargar copia JSON</button></section>
+      <section className="card p-5 sm:p-6"><div className="grid h-11 w-11 place-items-center rounded-xl bg-orange-400/10 text-orange-300"><Upload size={20}/></div><h2 className="display mt-5 text-lg font-extrabold">Restaurar datos</h2><p className="mt-2 text-sm leading-6 text-slate-500">La restauración reemplaza todos los datos actuales. Primero validamos el archivo completo y sus relaciones; cualquier error cancela la operación sin cambios parciales.</p><label className="mt-5 block cursor-pointer rounded-xl border border-dashed border-white/[0.12] p-4 text-center text-sm font-bold text-slate-300 hover:border-[#dfff73]/40"><Upload className="mx-auto mb-2 text-slate-500" size={18}/>{fileName||'Selecciona una copia JSON'}<input ref={fileInputRef} type="file" accept="application/json,.json" className="hidden" onChange={e=>void selectFile(e.target.files?.[0]??null)}/></label>
+        {backup&&<><div className="mt-4 rounded-xl border border-white/[0.06] bg-black/10 p-4"><p className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">Contenido a importar</p><div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">{counts.map(([key,value])=><p key={key} className="truncate text-slate-400">{key.split('_').join(' ')}: <b className="text-white">{value.length}</b></p>)}</div></div><label className="field mt-4">Escribe RESTAURAR para confirmar<input value={confirmation} onChange={e=>setConfirmation(e.target.value)} autoComplete="off" placeholder="RESTAURAR"/></label><div className="mt-4 flex gap-3"><button disabled={busy||confirmation!=='RESTAURAR'} onClick={restore} className="btn-primary flex-1 justify-center bg-orange-300 hover:bg-orange-200">Reemplazar y restaurar</button><button type="button" disabled={busy} onClick={()=>{setBackup(null);setFileName('');setConfirmation('');if(fileInputRef.current)fileInputRef.current.value=''}} className="rounded-xl border border-white/[0.08] px-4 text-sm font-bold text-slate-400 hover:text-white">Cancelar</button></div></>}
+      </section>
+    </div>
+    {feedback&&<div role="status" className="mt-5 rounded-xl border border-[#dfff73]/15 bg-[#dfff73]/5 p-4 text-sm text-[#dfff73]">{feedback}</div>}
+  </>
 }

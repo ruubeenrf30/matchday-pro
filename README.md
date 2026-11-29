@@ -1,21 +1,64 @@
 # MatchDay Pro
 
-Aplicacion web autocontenida para gestionar ligas, torneos relampago y partidos sueltos de Futbol 7 y Padel.
+Aplicación web local para organizar ligas, eliminatorias, torneos americanos y partidos de Fútbol 7 y pádel. Incluye balanceo de equipos, resultados y actas, clasificación, perfiles con estadísticas, tarjetas compartibles y copias de seguridad JSON.
 
-## Arranque
+## Requisitos
+
+- Node.js 20 LTS o posterior
+- npm 10 o posterior
+
+`better-sqlite3` usa SQLite local: no se necesita configurar una base de datos ni servicios externos.
+
+## Instalación y arranque
+
+Desde la raíz del repositorio:
 
 ```bash
 npm install
-npm run seed
+npm run seed       # opcional: carga 16 jugadores y la liga de ejemplo
 npm run dev
 ```
 
-- Cliente: http://localhost:5173
-- API: http://localhost:3001
-- Base de datos SQLite: `server/data/matchday.db`
+- Web: http://localhost:5173
+- API: http://localhost:3001/api
+- SQLite: `server/data/matchday.db`
 
-## Construccion
+La API crea el esquema al arrancar. La base persiste entre reinicios y no se versiona en Git. `npm run seed` reemplaza los datos locales por los datos de demostración.
+
+## Comandos
 
 ```bash
-npm run build
+npm run dev        # cliente Vite y API Express
+npm run build      # compilación TypeScript del servidor y build del cliente
+npm test           # Vitest: pruebas unitarias, SQLite e integración HTTP
+npm run test:watch # Vitest en modo watch
+npm run seed       # reinicializa datos de demostración
+npm start          # arranca la API compilada
 ```
+
+## Arquitectura
+
+```text
+client/                 React + TypeScript + Vite + Tailwind
+  src/App.tsx            Vistas, flujos y componentes de la interfaz
+  src/teamBalancer.ts    Balanceo de plantilla por ELO y posiciones
+  src/teamBalancer.test.ts
+server/
+  src/index.ts           API REST Express, validación Zod y export/import
+  src/db.ts              Esquema SQLite y conexión persistente
+  src/domain.ts          Calendarios, americano, clasificación y ELO
+  src/seed.ts            Datos ficticios de demostración
+  tests/                 Pruebas unitarias e integración con Vitest
+```
+
+El cliente envía `/api` a Express mediante el proxy de Vite durante desarrollo. Los datos se guardan en SQLite con claves foráneas habilitadas. El endpoint de acta escribe marcador, estadísticas, historial y cambios de ELO en una transacción; los resultados finalizados no se pueden aplicar dos veces.
+
+## Uso
+
+- **Competiciones:** crea una liga, eliminatoria o americano. Las ligas generan un calendario round-robin y clasificación; los resultados de eliminatoria avanzan al ganador.
+- **Team Balancer:** convoca jugadores, selecciona el número de equipos y genera grupos equilibrados. Se puede ajustar la asignación manualmente antes de confirmar.
+- **Partidos:** registra marcador, detalles de pádel, MVP y estadísticas. Los encuentros finalizados permiten descargar una Match Card o copiarla como imagen cuando el navegador lo soporta.
+- **Jugadores:** abre un perfil para consultar ELO, victorias, racha, mejor socio, bestia negra y evolución disponible.
+- **Copia de seguridad:** descarga un JSON completo. Para restaurar, selecciona un archivo MatchDay Pro v1 de hasta 50 MB, revisa el resumen de tablas y escribe `RESTAURAR`. La API valida el esquema y las relaciones antes de hacer el reemplazo transaccional; un archivo inválido no deja la base parcialmente modificada.
+
+La API de salud se puede comprobar en `GET /api/health`. Para pruebas, el proyecto usa una base SQLite en memoria y no modifica `server/data/matchday.db`.
