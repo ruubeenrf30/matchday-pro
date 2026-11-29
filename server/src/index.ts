@@ -220,6 +220,106 @@ app.post('/api/match-stats', validate(statSchema), (req, res) => {
   res.status(201).json(db.prepare('SELECT * FROM match_stats WHERE match_id=? AND player_id=?').get(req.body.match_id, req.body.player_id))
 })
 
+app.get('/api/players/:id/profile', (req, res) => {
+  const playerId = Number(req.params.id)
+  const player = db.prepare('SELECT * FROM players WHERE id=?').get(playerId)
+  if (!player) return res.status(404).json({ error: 'Jugador no encontrado' })
+
+  const matches = db.prepare(`
+    SELECT m.*, ht.id AS home_team_id, at.id AS away_team_id
+    FROM matches m
+    LEFT JOIN teams ht ON ht.id=m.home_team_id
+    LEFT JOIN teams at ON at.id=m.away_team_id
+    WHERE m.status='FINALIZADO'
+      AND (EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=m.home_team_id AND tm.player_id=?)
+        OR EXISTS (SELECT 1 FROM team_members tm WHERE tm.team_id=m.away_team_id AND tm.player_id=?))
+    ORDER BY m.played_at ASC, m.id ASC
+  `).all(playerId, playerId) as Array<{
+    id:number; round_name:string; played_at:string|null; home_team_id:number|null; away_team_id:number|null;
+    home_score:number; away_score:number; sport_score:string|null; mvp_player_id:number|null
+  }>
+
+  const matchesWithContext = matches.map(match => {
+    const side = db.prepare('SELECT team_id FROM team_members WHERE player_id=? AND team_id IN (?,?)')
+      .get(playerId, match.home_team_id, match.away_team_id) as { team_id:number } | undefined
+    const isHome = side?.team_id === match.home_team_id
+    const teamId = isHome ? match.home_team_id : match.away_team_id
+    const rivalTeamId = isHome ? match.away_team_id : match.home_team_id
+    const ownScore = isHome ? match.home_score : match.away_score
+    const rivalScore = isHome ? match.away_score : match.home_score
+    const outcome = ownScore > rivalScore ? 'W' : ownScore < rivalScore ? 'L' : 'D'
+    return { ...match, teamId, rivalTeamId, outcome }
+  })
+
+  const currentElo = (player as { elo:number }).elo
+  const deltas = matchesWithContext.map(match => (
+    match.mvp_player_id === playerId ? 5 : 0
+  ))
+  const baseDeltas = matchesWithContext.map(match => match.outcome === 'W' ? 3 : match.outcome === 'L' ? -2 : 1)
+  const allDeltas = matchesWithContext.map((match, index) => baseDeltas[index] + deltas[index])
+  let elo = currentElo - allDeltas.reduce((sum, delta) => sum + delta, 0)
+  const history = matchesWithContext.map((match, index) => {
+    elo = Math.max(1, Math.min(100, elo + allDeltas[index]))
+    return {
+      match: match.id,
+      date: match.played_at ?? `Partido ${match.id}`,
+      elo,
+      outcome: match.outcome,
+      round: match.round_name,
+    }
+  })
+
+  const wins = matchesWithContext.filter(match => match.outcome === 'W').length
+  const draws = matchesWithContext.filter(match => match.outcome === 'D').length
+  const winRate = matchesWithContext.length ? Math.round((wins / matchesWithContext.length) * 100) : 0
+  const recent = matchesWithContext.slice(-5).map(match => match.outcome)
+
+  const partnerStats = new Map<number, { wins:number; matches:number; name:string }>()
+  const rivalStats = new Map<number, { losses:number; matches:number; name:string }>()
+  for (const match of matchesWithContext) {
+    if (match.teamId) {
+      const partners = db.prepare('SELECT p.id,p.name FROM team_members tm JOIN players p ON p.id=tm.player_id WHERE tm.team_id=? AND tm.player_id<>?')
+        .all(match.teamId, playerId) as Array<{ id:number; name:string }>
+      for (const partner of partners) {
+        const entry = partnerStats.get(partner.id) ?? { wins:0, matches:0, name:partner.name }
+        entry.matches++
+        if (match.outcome === 'W') entry.wins++
+        partnerStats.set(partner.id, entry)
+      }
+    }
+    if (match.rivalTeamId) {
+      const rivals = db.prepare('SELECT p.id,p.name FROM team_members tm JOIN players p ON p.id=tm.player_id WHERE tm.team_id=?')
+        .all(match.rivalTeamId) as Array<{ id:number; name:string }>
+      for (const rival of rivals) {
+        const entry = rivalStats.get(rival.id) ?? { losses:0, matches:0, name:rival.name }
+        entry.matches++
+        if (match.outcome === 'L') entry.losses++
+        rivalStats.set(rival.id, entry)
+      }
+    }
+  }
+
+  const partners = [...partnerStats.values()].filter(entry => entry.matches > 0)
+    .sort((a,b) => (b.wins/b.matches)-(a.wins/a.matches) || b.matches-a.matches)
+  const rivals = [...rivalStats.values()].filter(entry => entry.matches > 0)
+    .sort((a,b) => (b.losses/b.matches)-(a.losses/a.matches) || b.losses-a.losses)
+
+  res.json({
+    player,
+    summary: {
+      played: matchesWithContext.length,
+      wins,
+      draws,
+      losses: matchesWithContext.length - wins - draws,
+      winRate,
+      recent,
+    },
+    history,
+    bestPartner: partners[0] ? { name:partners[0].name, rate:Math.round(partners[0].wins/partners[0].matches*100), matches:partners[0].matches } : null,
+    nemesis: rivals[0] ? { name:rivals[0].name, rate:Math.round(rivals[0].losses/rivals[0].matches*100), matches:rivals[0].matches } : null,
+  })
+})
+
 const generateFixturesSchema = z.object({
   event_id: z.number().int().positive(),
 })
