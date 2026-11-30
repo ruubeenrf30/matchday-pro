@@ -14,6 +14,7 @@ import {
   validateLocalBackup,
 } from './localApi'
 import { addLiveEvent, getLiveEvents, resetCurrentLiveSet, saveLiveSession, undoLastLiveEvent } from './liveMatchStore'
+import { clearTodayConvocation, getTodayConvocation, saveTodayConvocation } from './todayConvocation'
 
 async function addTestPlayers(count=8,sport:'PADEL'|'FUTBOL7'='FUTBOL7') {
   await localDb.players.bulkAdd(Array.from({length:count},(_,index)=>({
@@ -145,6 +146,17 @@ describe('offline data layer', () => {
     expect(reset).toHaveLength(1)
     expect(await getLiveEvents(1)).toHaveLength(3)
     expect(await getPendingSyncCount()).toBe(7)
+  })
+
+  it('persists a per-sport today convocation locally without creating a sync operation',async()=>{
+    await saveTodayConvocation('PADEL',[4,2,4,0,-1])
+    await saveTodayConvocation('FUTBOL7',[8,7])
+
+    await expect(getTodayConvocation('PADEL')).resolves.toEqual([4,2])
+    await expect(getTodayConvocation('FUTBOL7')).resolves.toEqual([8,7])
+    await clearTodayConvocation('PADEL')
+    await expect(getTodayConvocation('PADEL')).resolves.toEqual([])
+    await expect(getPendingSyncCount()).resolves.toBe(0)
   })
 
   it('generates local league fixtures and stores match results, ELO, and pending operations', async () => {

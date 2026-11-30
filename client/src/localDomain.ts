@@ -67,6 +67,32 @@ export type HeadToHeadResult = {
   recent:HeadToHeadRow[]
 }
 
+export function summarizeCurrentStreak(outcomes:Array<'W'|'D'|'L'>):{outcome:'W'|'D'|'L'|null;length:number} {
+  const outcome=outcomes[outcomes.length-1]??null
+  if(outcome===null)return {outcome:null,length:0}
+  let length=0
+  for(let index=outcomes.length-1;index>=0&&outcomes[index]===outcome;index--)length++
+  return {outcome,length}
+}
+
+export type PlayerStatTotals={goals:number;assists:number;yellowCards:number;redCards:number;points:number}
+
+export function calculatePlayerStatTotals(
+  playerId:number,
+  matchIds:number[],
+  stats:Array<{match_id:number;player_id:number;goals:number;assists:number;yellow_cards:number;red_cards:number;points_won:number}>,
+):PlayerStatTotals {
+  const playedMatches=new Set(matchIds)
+  return stats.filter(row=>row.player_id===playerId&&playedMatches.has(row.match_id))
+    .reduce((totals,row)=>({
+      goals:totals.goals+row.goals,
+      assists:totals.assists+row.assists,
+      yellowCards:totals.yellowCards+row.yellow_cards,
+      redCards:totals.redCards+row.red_cards,
+      points:totals.points+row.points_won,
+    }),{goals:0,assists:0,yellowCards:0,redCards:0,points:0})
+}
+
 export function calculateHeadToHead(
   leftPlayers:number[],
   rightPlayers:number[],

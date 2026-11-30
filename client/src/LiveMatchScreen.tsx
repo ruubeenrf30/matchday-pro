@@ -101,9 +101,13 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
   const [finalAway,setFinalAway]=useState(0)
   const [mvp,setMvp]=useState('')
   const [busy,setBusy]=useState(false)
+  const [eventMutationBusy,setEventMutationBusy]=useState(false)
   const [error,setError]=useState('')
   const startedAt=useRef(0)
   const persistedSecond=useRef(-1)
+  const eventMutationRef=useRef(false)
+  const lastEventMutationAt=useRef(Number.NEGATIVE_INFINITY)
+  const eventMutationTimer=useRef<number|undefined>(undefined)
   const sessionRef=useRef<LiveSessionRecord>(makeSession(match.id,'Partido',0,25,false,false,'golden'))
   sessionRef.current=makeSession(match.id,period,elapsed,halfMinutes,extraTime,penalties,pointRule)
 
@@ -179,6 +183,7 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
   },[wakeLock])
 
   useEffect(()=>()=>{void saveLiveSession(sessionRef.current)},[match.id])
+  useEffect(()=>()=>{if(eventMutationTimer.current!==undefined)window.clearTimeout(eventMutationTimer.current)},[])
 
   const changePeriod=(next:PeriodKey)=>{
     setRunning(false)
@@ -199,6 +204,7 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
     else setConfirmFinish(true)
   }
   const record=async(kind:LiveEventKind,side:'home'|'away')=>{
+    if(!beginEventMutation())return
     setError('')
     try {
       const event=await addLiveEvent({
@@ -208,16 +214,20 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
       setEvents(current=>[...current,event])
       playTone(muted,kind==='GOAL'||kind==='SET'?780:560)
     } catch(err) {setError(err instanceof Error?err.message:'No se pudo guardar la acción')}
+    finally {endEventMutation()}
   }
   const undo=async()=>{
+    if(!beginEventMutation())return
     setError('')
     try{
       const removed=await undoLastLiveEvent(match.id)
       if(removed)setEvents(current=>current.filter(event=>event.id!==removed.id))
       else setError('No hay acciones para deshacer.')
     }catch(err){setError(err instanceof Error?err.message:'No se pudo deshacer la acción')}
+    finally {endEventMutation()}
   }
   const resetSet=async()=>{
+    if(!beginEventMutation())return
     setError('')
     try{
       const removed=await resetCurrentLiveSet(match.id)
@@ -225,6 +235,7 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
       const removedIds=new Set(removed.map(event=>event.id))
       setEvents(current=>current.filter(event=>!removedIds.has(event.id)))
     }catch(err){setError(err instanceof Error?err.message:'No se pudo reiniciar el set')}
+    finally {endEventMutation()}
   }
   const toggleTimer=()=>{
     if(running){
@@ -282,6 +293,22 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
   const sideName=(side:'home'|'away')=>side==='home'?(match.home_name??'Local'):(match.away_name??'Visitante')
   const actionButtons:LiveEventKind[]=soccer?['GOAL','ASSIST','YELLOW_CARD','RED_CARD']:['GAME','SET']
   const actionLabel:Record<LiveEventKind,string>={GOAL:'Gol',ASSIST:'Asistencia',YELLOW_CARD:'Amarilla',RED_CARD:'Roja',GAME:'Juego',SET:'Set'}
+  const beginEventMutation=()=>{
+    if(eventMutationRef.current)return false
+    const now=Date.now()
+    eventMutationRef.current=true
+    lastEventMutationAt.current=now
+    setEventMutationBusy(true)
+    return true
+  }
+  const endEventMutation=()=>{
+    const cooldown=Math.max(0,350-(Date.now()-lastEventMutationAt.current))
+    eventMutationTimer.current=window.setTimeout(()=>{
+      eventMutationRef.current=false
+      setEventMutationBusy(false)
+      eventMutationTimer.current=undefined
+    },cooldown)
+  }
 
   return <div className="fixed inset-0 z-[80] overflow-y-auto bg-[#07090d] text-white" role="dialog" aria-modal="true" aria-label="Partido en directo">
     <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col px-4 pb-[max(16px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))] sm:px-6">
@@ -320,7 +347,7 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
             {eligiblePlayers[side].map(player=><option key={player.id} value={player.id}>{player.name}</option>)}
           </select>
           <div className="grid grid-cols-2 gap-2">
-            {actionButtons.map(kind=><button key={kind} onClick={()=>void record(kind,side)} className="min-h-12 rounded-xl border border-white/[0.08] bg-white/[0.035] px-2 text-xs font-extrabold active:scale-[.98] active:bg-[#dfff73]/10">+ {actionLabel[kind]}</button>)}
+            {actionButtons.map(kind=><button key={kind} disabled={eventMutationBusy} onClick={()=>void record(kind,side)} className="min-h-14 touch-manipulation rounded-xl border border-white/[0.08] bg-white/[0.035] px-2 text-xs font-extrabold active:scale-[.98] active:bg-[#dfff73]/10 disabled:cursor-wait disabled:opacity-50">+ {actionLabel[kind]}</button>)}
           </div>
         </div>)}
       </section>
@@ -329,10 +356,11 @@ export default function LiveMatchScreen({match,players,onCancel,onComplete}:Prop
         {soccer&&<><label className="flex min-h-11 items-center gap-2 rounded-xl border border-white/10 px-3 text-xs text-slate-300"><Clock3 size={15}/><span>Parte (min)</span><input aria-label="Duración de cada parte en minutos" type="number" min="15" max="45" value={halfMinutes} onChange={event=>setHalfMinutes(Math.max(15,Math.min(45,Number(event.target.value)||25)))} className="w-12 bg-transparent text-center font-bold text-white"/></label><button aria-pressed={extraTime} onClick={()=>setExtraTime(value=>!value)} className={`min-h-11 rounded-xl border px-3 text-xs font-bold ${extraTime?'border-[#dfff73]/30 text-[#dfff73]':'border-white/10 text-slate-400'}`}>Prórroga {extraTime?'✓':'+'}</button><button aria-pressed={penalties} onClick={()=>setPenalties(value=>!value)} className={`min-h-11 rounded-xl border px-3 text-xs font-bold ${penalties?'border-[#dfff73]/30 text-[#dfff73]':'border-white/10 text-slate-400'}`}>Penaltis {penalties?'✓':'+'}</button></>}
         {!soccer&&<button onClick={()=>setPointRule(value=>value==='golden'?'advantage':'golden')} className="min-h-11 rounded-xl border border-white/10 px-3 text-xs font-bold text-slate-300">Regla: {pointRule==='golden'?'Punto de oro':'Ventaja'}</button>}
         {soccer&&<button onClick={advancePeriod} className="min-h-11 rounded-xl border border-[#dfff73]/20 px-3 text-xs font-bold text-[#dfff73]">{period==='Penaltis'?'Cerrar penaltis':'Siguiente periodo'}</button>}
-        {!soccer&&<button onClick={()=>void resetSet()} className="min-h-11 rounded-xl border border-white/10 px-3 text-xs font-bold text-slate-400"><RotateCcw className="mr-1 inline" size={13}/>Reiniciar set</button>}
-        <button onClick={()=>void undo()} className="ml-auto flex min-h-11 items-center gap-2 rounded-xl border border-white/10 px-3 text-xs font-bold text-slate-300"><Undo2 size={15}/>Deshacer</button>
+        {!soccer&&<button disabled={eventMutationBusy} onClick={()=>void resetSet()} className="min-h-12 touch-manipulation rounded-xl border border-white/10 px-3 text-xs font-bold text-slate-400 disabled:opacity-50"><RotateCcw className="mr-1 inline" size={13}/>Reiniciar set</button>}
+        <button disabled={eventMutationBusy} onClick={()=>void undo()} className="ml-auto flex min-h-12 min-w-12 touch-manipulation items-center justify-center gap-2 rounded-xl border border-white/10 px-3 text-xs font-bold text-slate-300 disabled:cursor-wait disabled:opacity-50"><Undo2 size={15}/>{eventMutationBusy?'Un momento…':'Deshacer'}</button>
       </section>
 
+      {eventMutationBusy&&<p role="status" className="mt-2 text-center text-[11px] text-slate-500">Procesando acción; los controles se reactivan en un instante…</p>}
       {!wakeSupported&&<p role="status" className="mt-2 text-[11px] text-slate-500">El bloqueo de pantalla no está disponible en este navegador; el cronómetro seguirá funcionando.</p>}
       <button onClick={()=>setWakeLock(value=>!value)} aria-pressed={wakeLock} className="mt-2 flex min-h-11 items-center justify-center gap-2 rounded-xl border border-white/[0.08] text-xs font-bold text-slate-400"><LockKeyhole size={15}/>{wakeLock?'Mantener pantalla activa: activado':'Mantener pantalla activa'}</button>
 

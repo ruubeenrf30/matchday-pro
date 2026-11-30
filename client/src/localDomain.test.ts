@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { MatchRecord, PlayerRecord, TeamMemberRecord } from './localDb'
 import {
+  calculatePlayerStatTotals,
   calculateEloDeltas,
   calculateHeadToHead,
   calculatePlayerBadges,
   calculatePlayerProfile,
   calculateStandings,
+  summarizeCurrentStreak,
 } from './localDomain'
 
 const players:PlayerRecord[]=[
@@ -33,6 +35,20 @@ describe('competitive player features',()=>{
     expect(calculatePlayerBadges(player.id,[player],[],[],[])).toEqual([])
     expect(calculateStandings([],[])).toEqual([])
     expect(calculateEloDeltas(0,0,null,[],[]).size).toBe(0)
+  })
+
+  it('summarizes the current streak from the most recent result, including empty history',()=>{
+    expect(summarizeCurrentStreak([])).toEqual({outcome:null,length:0})
+    expect(summarizeCurrentStreak(['W','L','D','D'])).toEqual({outcome:'D',length:2})
+    expect(summarizeCurrentStreak(['W','W','L'])).toEqual({outcome:'L',length:1})
+  })
+
+  it('totals only the player stats from their completed profile history',()=>{
+    expect(calculatePlayerStatTotals(1,[1],[
+      {match_id:1,player_id:1,goals:2,assists:1,yellow_cards:1,red_cards:0,points_won:0},
+      {match_id:2,player_id:1,goals:5,assists:4,yellow_cards:0,red_cards:0,points_won:0},
+      {match_id:1,player_id:2,goals:3,assists:0,yellow_cards:0,red_cards:1,points_won:0},
+    ])).toEqual({goals:2,assists:1,yellowCards:1,redCards:0,points:0})
   })
 
   it('calculates head-to-head wins together and against with padel games',()=>{

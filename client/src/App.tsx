@@ -9,6 +9,8 @@ import { balanceTeams, type BalancedPlayer } from './teamBalancer'
 import LiveMatchScreen from './LiveMatchScreen'
 import { isNativePlatform, shareNativeFile, shareNativeText } from './nativeShare'
 import { formatWhatsAppMatchSummary, type MatchSummaryInput } from './matchSummary'
+import { clearTodayConvocation, getTodayConvocation, saveTodayConvocation } from './todayConvocation'
+import { calculatePlayerStatTotals, summarizeCurrentStreak } from './localDomain'
 import {
   initializeAppData,
   localApiRequest,
@@ -214,10 +216,10 @@ export default function App() {
         <header className="sticky top-0 z-30 h-[72px] border-b border-white/[0.07] bg-[#090b0f]/90 px-5 backdrop-blur-xl lg:px-8">
           <div className="flex h-full items-center justify-between">
             <div className="flex items-center gap-3"><button aria-label="Abrir navegación" className="grid h-11 w-11 place-items-center rounded-lg lg:hidden" onClick={() => setSidebar(true)}><Menu /></button>{tab!=='Partidos'&&<div className="relative hidden sm:block"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-600" size={16}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Buscar..." className="w-64 rounded-xl border border-white/[0.07] bg-white/[0.03] py-2.5 pl-10 pr-3 text-sm text-white outline-none focus:border-[#dfff73]/50"/></div>}</div>
-            {tab === 'Competiciones' && <button onClick={()=>setModal('event')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nueva competición</span></button>}
-            {tab === 'Jugadores' && <button onClick={()=>setModal('player')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo jugador</span></button>}
+            {tab === 'Competiciones' && <button aria-label="Nueva competición" onClick={()=>setModal('event')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nueva competición</span></button>}
+            {tab === 'Jugadores' && <button aria-label="Nuevo jugador" onClick={()=>setModal('player')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo jugador</span></button>}
             <div className={`hidden rounded-full border px-3 py-1.5 text-xs font-bold sm:block ${pendingSyncCount||!backendOnline?'border-amber-400/20 text-amber-200':'border-white/[0.07] text-slate-400'}`}>{storageReady?'IndexedDB · ':''}{syncLabel}</div>
-            {tab === 'Partidos' && <button onClick={()=>setModal('match')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo partido</span></button>}
+            {tab === 'Partidos' && <button aria-label="Nuevo partido" onClick={()=>setModal('match')} className="btn-primary"><CirclePlus size={17}/><span className="hidden sm:inline">Nuevo partido</span></button>}
           </div>
         </header>
 
@@ -401,22 +403,38 @@ function TeamBalancer({ players, teams, onChanged, onCreatePlayer }: { players:P
 function QuickMatchBuilder({players,onCreatePlayer,onCreated}:{players:Player[];onCreatePlayer:()=>void;onCreated:(match:Match,direct:boolean)=>void}) {
     const [sport,setSport]=useState<Sport>('FUTBOL7')
     const [selected,setSelected]=useState<number[]>([])
+    const [convocationLoading,setConvocationLoading]=useState(true)
     const [groups,setGroups]=useState<Player[][]>([])
     const [picked,setPicked]=useState<{team:number;index:number}|null>(null)
     const [error,setError]=useState('')
     const [saving,setSaving]=useState(false)
     const available=players.filter(player=>player.preferred_sport===sport)
+    useEffect(()=>{
+      let active=true
+      setConvocationLoading(true)
+      getTodayConvocation(sport)
+        .then(ids=>{
+          if(active)setSelected(ids.filter(id=>players.some(player=>player.id===id&&player.preferred_sport===sport)))
+        })
+        .catch(err=>{if(active)setError(err instanceof Error?err.message:'No se pudo recuperar la convocatoria local')})
+        .finally(()=>{if(active)setConvocationLoading(false)})
+      return()=>{active=false}
+    },[sport,players])
     const quickCounts=sport==='PADEL'?[4]:[10,12,14].filter(count=>count<=available.length)
     if(sport==='FUTBOL7'&&!quickCounts.length) {
       const fallback=Math.floor(Math.min(14,available.length)/2)*2
       if(fallback>=4)quickCounts.push(fallback)
     }
     const average=(team:Player[])=>team.length?Math.round(team.reduce((sum,player)=>sum+player.elo,0)/team.length):0
+    const canGenerate=!convocationLoading&&(sport==='PADEL'
+      ?selected.length===4
+      :selected.length>=4&&selected.length<=14&&selected.length%2===0)
 
-    const generate=(ids=selected)=>{
+    const generate=async(ids=selected)=>{
       const pool=available.filter(player=>ids.includes(player.id))
       setError('')
       try {
+        await saveTodayConvocation(sport,ids)
         if(sport==='PADEL'&&pool.length!==4)throw new Error('Selecciona exactamente 4 jugadores para formar dos parejas.')
         if(sport==='FUTBOL7'&&(pool.length<4||pool.length>14||pool.length%2!==0)) {
           throw new Error('Selecciona un número par de 4 a 14 jugadores.')
@@ -428,17 +446,23 @@ function QuickMatchBuilder({players,onCreatePlayer,onCreated}:{players:Player[];
         setError(err instanceof Error?err.message:'No se pudieron equilibrar los equipos.')
       }
     }
-    const changeSport=(next:Sport)=>{setSport(next);setSelected([]);setGroups([]);setPicked(null);setError('')}
+    const changeSport=(next:Sport)=>{setSport(next);setConvocationLoading(true);setSelected([]);setGroups([]);setPicked(null);setError('')}
     const togglePlayer=(id:number)=>{
       if(groups.length)setGroups([])
-      setSelected(current=>{
-        return current.includes(id)?current.filter(value=>value!==id):[...current,id]
-      })
+      const next=selected.includes(id)?selected.filter(value=>value!==id):[...selected,id]
+      setSelected(next)
+      void saveTodayConvocation(sport,next).catch(err=>setError(err instanceof Error?err.message:'No se pudo guardar la convocatoria local'))
     }
     const selectQuick=(count:number)=> {
       const ids=available.slice(0,count).map(player=>player.id)
       setSelected(ids)
-      generate(ids)
+      void generate(ids)
+    }
+    const clearConvocation=async()=>{
+      try{
+        await clearTodayConvocation(sport)
+        setSelected([]);setGroups([]);setPicked(null);setError('')
+      }catch(err){setError(err instanceof Error?err.message:'No se pudo borrar la convocatoria local')}
     }
     const swap=(team:number,index:number)=>{
       if(!picked){setPicked({team,index});return}
@@ -476,17 +500,17 @@ function QuickMatchBuilder({players,onCreatePlayer,onCreated}:{players:Player[];
         <section className="card min-w-0 p-4 sm:p-5">
           <div className="mb-4 grid grid-cols-2 gap-2">{(['FUTBOL7','PADEL'] as Sport[]).map(value=><button key={value} onClick={()=>changeSport(value)} className={`min-h-11 rounded-xl text-xs font-extrabold ${sport===value?'bg-[#dfff73] text-[#10130b]':'border border-white/10 text-slate-400'}`}>{value==='FUTBOL7'?'Fútbol 7':'Pádel'}</button>)}</div>
           <div className="mb-3 flex flex-wrap gap-2">
-            {quickCounts.map(count=><button key={count} disabled={available.length<count} onClick={()=>selectQuick(count)} className="min-h-11 rounded-lg border border-white/10 px-2.5 text-[11px] font-bold text-slate-300 disabled:opacity-40">{sport==='PADEL'?'Convocar 4':`Convocar ${count}`}</button>)}
+            {quickCounts.map(count=><button key={count} disabled={convocationLoading||available.length<count} onClick={()=>selectQuick(count)} className="min-h-11 rounded-lg border border-white/10 px-2.5 text-[11px] font-bold text-slate-300 disabled:opacity-40">{sport==='PADEL'?'Convocar 4':`Convocar ${count}`}</button>)}
           </div>
-          <div className="mb-2 flex items-center justify-between gap-2"><h2 className="text-sm font-extrabold">Convocatoria</h2><span className="text-[11px] text-slate-500">{selected.length} seleccionados</span></div>
+          <div className="mb-2 flex items-center justify-between gap-2"><div><h2 className="text-sm font-extrabold">Convocatoria de hoy</h2><p className="mt-1 text-[10px] text-slate-500">{selected.length} confirmados · guardada en este dispositivo</p>{sport==='PADEL'&&<p className="mt-1 text-[10px] text-slate-600">Los confirmados se distribuirán en parejas equilibradas.</p>}</div><button onClick={()=>void clearConvocation()} disabled={convocationLoading||!selected.length} className="min-h-11 rounded-lg px-2 text-[10px] font-bold text-slate-500 hover:text-white disabled:opacity-40">Vaciar</button></div>
           <div className="max-h-[45vh] space-y-1 overflow-y-auto overscroll-contain pr-1 sm:max-h-[520px]">
-            {available.map(player=><button key={player.id} onClick={()=>togglePlayer(player.id)} className={`flex min-h-12 w-full min-w-0 items-center gap-2 rounded-xl px-2 text-left ${selected.includes(player.id)?'bg-[#dfff73]/10':'hover:bg-white/[0.04]'}`}>
+            {available.map(player=><button key={player.id} aria-pressed={selected.includes(player.id)} disabled={convocationLoading} onClick={()=>togglePlayer(player.id)} className={`flex min-h-12 w-full min-w-0 items-center gap-2 rounded-xl px-2 text-left disabled:opacity-50 ${selected.includes(player.id)?'bg-[#dfff73]/10':'hover:bg-white/[0.04]'}`}>
               <span className={`grid h-5 w-5 shrink-0 place-items-center rounded border ${selected.includes(player.id)?'border-[#dfff73] bg-[#dfff73] text-[#10130b]':'border-slate-700'}`}>{selected.includes(player.id)&&<Check size={13}/>}</span>
               <span className="min-w-0 flex-1 truncate text-xs font-bold">{player.name}</span><span className="shrink-0 text-[10px] text-slate-500">{player.position??'—'}</span><b className="w-6 shrink-0 text-right text-xs text-[#dfff73]">{player.elo}</b>
             </button>)}
             {!available.length&&<p className="py-8 text-center text-xs text-slate-600">No hay jugadores de este deporte.</p>}
           </div>
-          <button onClick={()=>generate()} disabled={sport==='PADEL'?selected.length!==4:selected.length<4||selected.length>14||selected.length%2!==0} className="btn-primary mt-4 min-h-12 w-full justify-center"><Zap size={16}/>Equilibrar equipos</button>
+          <button onClick={()=>void generate()} disabled={!canGenerate} className="btn-primary mt-4 min-h-12 w-full justify-center"><Zap size={16}/>{convocationLoading?'Recuperando convocatoria…':'Equilibrar confirmados'}</button>
         </section>
         <section className="min-w-0">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -732,33 +756,59 @@ function MatchModal({ match,players,teams,events,onClose,onSaved,onStartLive }: 
 type PlayerProfile = {
   player:Player
   summary:{played:number;wins:number;draws:number;losses:number;winRate:number;recent:('W'|'L'|'D')[]}
-  history:{match:number;date:string;elo:number;outcome:string;round:string}[]
+  history:{match:number;date:string;elo:number;outcome:'W'|'L'|'D';round:string}[]
   bestPartner:{name:string;rate:number;matches:number}|null
   nemesis:{name:string;rate:number;matches:number}|null
   badges:Array<{id:string;name:string;description:string}>
 }
 
+type PlayerMatchStat={match_id:number;player_id:number;goals:number;assists:number;yellow_cards:number;red_cards:number;points_won:number}
+
 function PlayerProfileModal({ player,onClose }: { player:Player;onClose:()=>void }) {
   const [profile,setProfile]=useState<PlayerProfile|null>(null)
+  const [playerStats,setPlayerStats]=useState<PlayerMatchStat[]>([])
+  const [statsError,setStatsError]=useState('')
   const [loading,setLoading]=useState(true)
   useEffect(()=>{
     let active=true
-    api<PlayerProfile>(`/players/${player.id}/profile`).then(data=>{if(active)setProfile(data)}).catch(()=>{if(active)setProfile(null)}).finally(()=>{if(active)setLoading(false)})
+    setLoading(true);setProfile(null);setPlayerStats([]);setStatsError('')
+    const profileRequest=api<PlayerProfile>(`/players/${player.id}/profile`)
+      .then(data=>{if(active)setProfile(data)})
+      .catch(()=>{if(active)setProfile(null)})
+    const statsRequest=api<PlayerMatchStat[]>('/match-stats')
+      .then(rows=>{if(active)setPlayerStats(rows)})
+      .catch(err=>{if(active)setStatsError(err instanceof Error?err.message:'No se pudieron cargar las estadísticas acumuladas')})
+    void Promise.all([profileRequest,statsRequest]).finally(()=>{if(active)setLoading(false)})
     return ()=>{active=false}
   },[player.id])
   const data=profile?.history.map((point,index)=>({index:index+1,elo:point.elo,label:point.round}))
+  const totals=calculatePlayerStatTotals(player.id,profile?.history.map(point=>point.match)??[],playerStats)
+  const streak=summarizeCurrentStreak(profile?.history.map(point=>point.outcome)??[])
+  const streakWord=streak.outcome==='W'?'victoria':streak.outcome==='L'?'derrota':'empate'
+  const streakText=streak.length?`${streak.length} ${streakWord}${streak.length===1?'':'s'}`:'Sin encuentros'
   return <ModalShell title={player.name} subtitle={`${player.nickname?`“${player.nickname}” · `:''}${player.preferred_sport==='PADEL'?'Pádel':'Fútbol 7'}`} onClose={onClose}>
     {loading?<div className="grid h-80 place-items-center text-sm text-slate-500">Calculando estadísticas...</div>:profile?<div className="mt-6">
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <ProfileStat label="Encuentros" value={String(profile.summary.played)}/>
-        <ProfileStat label="Victorias" value={`${profile.summary.winRate}%`}/>
+        <ProfileStat label="Partidos" value={String(profile.summary.played)}/>
+        <ProfileStat label="Victorias" value={String(profile.summary.wins)}/>
+        <ProfileStat label="Empates" value={String(profile.summary.draws)}/>
+        <ProfileStat label="Derrotas" value={String(profile.summary.losses)}/>
+        <ProfileStat label="% victorias" value={`${profile.summary.winRate}%`}/>
+        <ProfileStat label="Racha actual" value={streakText}/>
         <ProfileStat label="ELO actual" value={String(profile.player.elo)} accent/>
         <ProfileStat label="Posición" value={player.position??'—'} />
       </div>
+      <section className="mt-4"><h3 className="mb-2 text-[10px] font-black uppercase tracking-wider text-slate-500">Estadísticas acumuladas</h3><div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+        <ProfileStat label="Goles" value={String(totals.goals)}/>
+        <ProfileStat label="Asistencias" value={String(totals.assists)}/>
+        <ProfileStat label="Amarillas" value={String(totals.yellowCards)}/>
+        <ProfileStat label="Rojas" value={String(totals.redCards)}/>
+        <ProfileStat label="Puntos" value={String(totals.points)}/>
+      </div>{statsError&&<p role="status" className="mt-2 text-[10px] text-amber-200">{statsError}</p>}</section>
       {profile.badges.length>0&&<div className="mt-4"><p className="mb-2 text-[10px] font-black uppercase tracking-wider text-slate-500">Insignias</p><div className="flex flex-wrap gap-2">{profile.badges.map(badge=><span key={badge.id} title={badge.description} className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#dfff73]/15 bg-[#dfff73]/[0.06] px-3 py-1.5 text-[10px] font-bold text-[#dfff73]"><Medal size={12}/><span className="truncate">{badge.name}</span></span>)}</div></div>}
       <div className="mt-4 grid gap-4 lg:grid-cols-[1fr_260px]">
         <div className="card p-4"><div className="mb-3 flex items-center justify-between"><h3 className="text-sm font-extrabold">Evolución de ELO</h3><TrendingUp size={16} className="text-[#dfff73]"/></div>{data?.length?<div className="h-56"><Suspense fallback={<div className="grid h-full place-items-center text-xs text-slate-600">Cargando gráfico...</div>}><PlayerEloChart data={data}/></Suspense></div>:<div className="grid h-56 place-items-center text-xs text-slate-600">Sin partidos suficientes para mostrar evolución</div>}</div>
-        <div className="card p-4"><h3 className="mb-4 text-sm font-extrabold">Racha reciente</h3><div className="flex gap-2">{profile.summary.recent.length?profile.summary.recent.map((r,i)=><div key={i} className={`grid h-9 w-9 place-items-center rounded-lg text-xs font-black ${r==='W'?'bg-[#dfff73] text-[#10130b]':r==='L'?'bg-red-500/15 text-red-300':'bg-slate-500/15 text-slate-300'}`}>{r}</div>):<span className="text-xs text-slate-600">Sin encuentros</span>}</div><div className="mt-5 space-y-3 border-t border-white/[0.06] pt-4"><div><p className="text-[10px] font-bold uppercase text-slate-600">Mejor socio</p><p className="mt-1 text-sm font-bold">{profile.bestPartner?profile.bestPartner.name:'Sin datos'}</p>{profile.bestPartner&&<p className="text-xs text-[#dfff73]">{profile.bestPartner.rate}% victorias · {profile.bestPartner.matches} juntos</p>}</div><div><p className="text-[10px] font-bold uppercase text-slate-600">Bestia negra</p><p className="mt-1 text-sm font-bold">{profile.nemesis?profile.nemesis.name:'Sin datos'}</p>{profile.nemesis&&<p className="text-xs text-red-300">{profile.nemesis.rate}% derrotas · {profile.nemesis.matches} encuentros</p>}</div></div></div>
+        <div className="card p-4"><h3 className="mb-4 text-sm font-extrabold">Últimos partidos <span className="font-normal text-slate-500">(V / D / E)</span></h3><div className="flex gap-2">{profile.summary.recent.length?profile.summary.recent.map((r,i)=><div key={i} aria-label={r==='W'?'Victoria':r==='L'?'Derrota':'Empate'} className={`grid h-9 w-9 place-items-center rounded-lg text-xs font-black ${r==='W'?'bg-[#dfff73] text-[#10130b]':r==='L'?'bg-red-500/15 text-red-300':'bg-slate-500/15 text-slate-300'}`}>{r==='W'?'V':r==='L'?'D':'E'}</div>):<span className="text-xs text-slate-600">Sin encuentros</span>}</div><div className="mt-5 space-y-3 border-t border-white/[0.06] pt-4"><div><p className="text-[10px] font-bold uppercase text-slate-600">Mejor socio</p><p className="mt-1 text-sm font-bold">{profile.bestPartner?profile.bestPartner.name:'Sin datos'}</p>{profile.bestPartner&&<p className="text-xs text-[#dfff73]">{profile.bestPartner.rate}% victorias · {profile.bestPartner.matches} juntos</p>}</div><div><p className="text-[10px] font-bold uppercase text-slate-600">Bestia negra</p><p className="mt-1 text-sm font-bold">{profile.nemesis?profile.nemesis.name:'Sin datos'}</p>{profile.nemesis&&<p className="text-xs text-red-300">{profile.nemesis.rate}% derrotas · {profile.nemesis.matches} encuentros</p>}</div></div></div>
       </div>
     </div>:<div className="grid h-80 place-items-center text-sm text-slate-600">No hay estadísticas disponibles.</div>}
   </ModalShell>
