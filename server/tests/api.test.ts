@@ -4,7 +4,7 @@ import { app } from '../src/index.js'
 import { db } from '../src/db.js'
 
 function clearDatabase() {
-  db.exec('DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
+  db.exec('DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
 }
 
 describe('REST integration', () => {
@@ -23,6 +23,8 @@ describe('REST integration', () => {
       VALUES (1,1,1,1,1,0,0,0);
       INSERT INTO elo_history (id,player_id,match_id,elo_before,elo_after,delta)
       VALUES (1,1,1,50,58,8);
+      INSERT INTO live_events (id,match_id,kind,side,player_id,period,elapsed_seconds,created_at)
+      VALUES ('00000000-0000-4000-8000-000000000001',1,'GOAL','home',1,'1.ª parte',123,'2026-01-01T10:00:00.000Z');
     `)
     const backupResponse = await request(app).get('/api/backup').expect(200)
     for (const table of ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history']) {
@@ -36,6 +38,7 @@ describe('REST integration', () => {
     expect(db.prepare('SELECT name FROM players WHERE id=1').get()).toEqual({ name:'Restored' })
     expect(db.prepare('SELECT name FROM players WHERE id=3').get()).toBeUndefined()
     expect(db.prepare('SELECT COUNT(*) AS count FROM elo_history').get()).toEqual({count:1})
+    expect(db.prepare('SELECT COUNT(*) AS count FROM live_events').get()).toEqual({count:1})
   })
 
   it('rejects malformed or unconfirmed restore requests without deleting current data', async () => {

@@ -111,10 +111,17 @@ const backupSchema = z.object({
       id:backupId, player_id:backupId, match_id:backupId, elo_before:z.number().int().min(1).max(100),
       elo_after:z.number().int().min(1).max(100), delta:z.number().int(), created_at:z.string().optional(),
     }).strict()).max(500000),
+    live_events: z.array(z.object({
+      id:z.string().uuid(), match_id:backupId,
+      kind:z.enum(['GOAL','ASSIST','YELLOW_CARD','RED_CARD','GAME','SET']),
+      side:z.enum(['home','away']), player_id:backupId.nullable(),
+      period:z.string().min(1).max(40), elapsed_seconds:z.number().int().min(0),
+      created_at:z.string().datetime(),
+    }).strict()).max(1000000).optional(),
   }).strict(),
 }).strict()
 
-const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history'] as const
+const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history','live_events'] as const
 function readBackupData() {
   return Object.fromEntries(backupTables.map(table => [
     table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
@@ -145,7 +152,7 @@ app.post('/api/backup/import', (req,res) => {
     if (request.data.expectedRevision && getBackupRevision() !== request.data.expectedRevision) {
       throw new Error('BACKUP_REVISION_CONFLICT')
     }
-    db.exec('DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
+    db.exec('DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
     const insertMany = (sql:string, rows:Array<Record<string,unknown>>) => {
       const statement = db.prepare(sql)
       for (const row of rows) statement.run(row)
@@ -160,6 +167,8 @@ app.post('/api/backup/import', (req,res) => {
     insertMany('INSERT INTO match_stats (id,match_id,player_id,goals,assists,yellow_cards,red_cards,points_won) VALUES (@id,@match_id,@player_id,@goals,@assists,@yellow_cards,@red_cards,@points_won)', data.match_stats)
     insertMany(`INSERT INTO elo_history (id,player_id,match_id,elo_before,elo_after,delta,created_at)
       VALUES (@id,@player_id,@match_id,@elo_before,@elo_after,@delta,COALESCE(@created_at,datetime('now')))`, data.elo_history)
+    insertMany(`INSERT INTO live_events (id,match_id,kind,side,player_id,period,elapsed_seconds,created_at)
+      VALUES (@id,@match_id,@kind,@side,@player_id,@period,@elapsed_seconds,@created_at)`, data.live_events ?? [])
   })
   try {
     restore()
@@ -170,7 +179,9 @@ app.post('/api/backup/import', (req,res) => {
     console.error('Database backup import failed:',error)
     return res.status(400).json({ error:'La copia contiene relaciones o identificadores incompatibles; no se modificaron los datos' })
   }
-  res.json({ ok:true, counts:Object.fromEntries(backupTables.map(table=>[table,data[table].length])) })
+  res.json({ ok:true, counts:Object.fromEntries(backupTables.map(table=>[
+    table,table==='live_events'?(data.live_events?.length??0):data[table].length,
+  ])) })
 })
 
 app.get('/api/dashboard', (_req, res) => {

@@ -2,9 +2,11 @@ import { lazy, Suspense, useEffect, useRef, useState, type DragEvent, type FormE
 import {
   Activity, ArrowLeft, CalendarDays, Check, ChevronRight, CirclePlus,
   LayoutDashboard, Menu, RefreshCcw, Search, Shield, Trophy, Users,
-  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Upload, Pencil,
+  Volleyball, X, Zap, GripVertical, Share2, Download, Copy, TrendingUp, Upload, Pencil, Timer,
 } from 'lucide-react'
 import { balanceTeams } from './teamBalancer'
+import LiveMatchScreen from './LiveMatchScreen'
+import { isNativePlatform, shareNativeFile } from './nativeShare'
 import {
   initializeAppData,
   localApiRequest,
@@ -15,7 +17,9 @@ import { getPendingSyncCount } from './localDb'
 
 const PlayerEloChart = lazy(() => import('./PlayerEloChart'))
 const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '')
-const API_LABEL = API_BASE === '/api' ? (import.meta.env.DEV ? 'http://localhost:3001 en desarrollo' : 'ruta configurada /api') : API_BASE
+const API_LABEL = isNativePlatform() && API_BASE === '/api' ? 'sin configurar'
+  : API_BASE === '/api' ? (import.meta.env.DEV ? 'http://localhost:3001 en desarrollo' : 'ruta configurada /api')
+  : API_BASE
 
 type Sport = 'PADEL' | 'FUTBOL7'
 type Tab = 'Resumen' | 'Competiciones' | 'Equipo Balancer' | 'Jugadores' | 'Partidos' | 'Copia de seguridad'
@@ -23,8 +27,8 @@ type Player = { id: number; name: string; nickname?: string; preferred_sport: Sp
 type EventRow = { id: number; name: string; sport: Sport; format: string; status: string; team_count: number; match_count: number }
 type Match = {
   id: number; event_id?: number; round_name: string; home_team_id?: number; away_team_id?: number;
-  home_name?: string; away_name?: string; home_score: number; away_score: number; sport_score?: string;
-  status: string; event_name?: string; mvp_player_id?: number; sport?:Sport; played_at?:string|null; created_at?:string
+  home_name?: string; away_name?: string; home_score: number; away_score: number;
+  status: string; event_name?: string; mvp_player_id?: number; sport?:Sport; sport_score?:string|null; played_at?:string|null; created_at?:string
 }
 type Team = { id: number; name: string; sport: Sport; member_count?: number; event_id?: number }
 type Standing = { team_id: number; name: string; pj: number; pg: number; pe: number; pp: number; gf: number; gc: number; dif: number; puntos: number }
@@ -45,6 +49,7 @@ export default function App() {
   const [selectedMatch, setSelectedMatch] = useState<Match | null>(null)
   const [selectedPlayer, setSelectedPlayer] = useState<Player | null>(null)
   const [cardMatch, setCardMatch] = useState<Match | null>(null)
+  const [liveMatch, setLiveMatch] = useState<Match | null>(null)
   const [editingPlayer, setEditingPlayer] = useState<Player | null>(null)
   const [error, setError] = useState('')
   const [backendOnline, setBackendOnline] = useState(() => navigator.onLine)
@@ -70,6 +75,10 @@ export default function App() {
   useEffect(() => {
     let active = true
     const checkBackend = async () => {
+      if(isNativePlatform()&&API_BASE==='/api'){
+        if(active)setBackendOnline(false)
+        return
+      }
       try {
         const response = await fetch(`${API_BASE}/health`, { cache:'no-store' })
         const contentType = response.headers.get('content-type') ?? ''
@@ -155,6 +164,10 @@ export default function App() {
     { name: 'Equipo Balancer', icon: Users }, { name: 'Jugadores', icon: Shield }, { name: 'Partidos', icon: Volleyball },
     { name: 'Copia de seguridad', icon: Upload },
   ]
+  const startLiveMatch=(match:Match)=>{
+    setModal(null)
+    setLiveMatch(match)
+  }
 
   if (!storageReady) {
     return (
@@ -210,20 +223,21 @@ export default function App() {
           {syncFeedback&&<div role="status" className="mb-5 rounded-xl border border-white/[0.08] bg-white/[0.03] px-4 py-3 text-xs text-slate-300">{syncFeedback}</div>}
           {error && <div className="mb-5 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-300">{error}</div>}
           {tab === 'Resumen' && <DashboardView dashboard={dashboard} events={events} matches={matches} setTab={setTab} openMatch={(m)=>{setSelectedMatch(m);setModal('match')}} />}
-          {tab === 'Competiciones' && <CompetitionsView events={events.filter(e=>e.name.toLowerCase().includes(query.toLowerCase()))} players={players} onChanged={load} onCard={setCardMatch}/>}
+          {tab === 'Competiciones' && <CompetitionsView events={events.filter(e=>e.name.toLowerCase().includes(query.toLowerCase()))} players={players} onChanged={load} onCard={setCardMatch} onStartLive={startLiveMatch}/>}
           {tab === 'Equipo Balancer' && <TeamBalancer players={players} teams={teams} onChanged={load}/>}
           {tab === 'Jugadores' && <PlayersView players={players.filter(p=>p.name.toLowerCase().includes(query.toLowerCase()))} onChanged={load} onOpen={(p)=>setSelectedPlayer(p)} onEdit={p=>{setEditingPlayer(p);setModal('player')}}/>}
-          {tab === 'Partidos' && <MatchesView matches={matches.filter(m=>(m.home_name??'').toLowerCase().includes(query.toLowerCase())||(m.away_name??'').toLowerCase().includes(query.toLowerCase())||(m.event_name??'').toLowerCase().includes(query.toLowerCase()))} onOpen={(m)=>{setSelectedMatch(m);setModal('match')}} onCard={setCardMatch}/>}
+          {tab === 'Partidos' && <MatchesView matches={matches.filter(m=>(m.home_name??'').toLowerCase().includes(query.toLowerCase())||(m.away_name??'').toLowerCase().includes(query.toLowerCase())||(m.event_name??'').toLowerCase().includes(query.toLowerCase()))} onOpen={(m)=>{setSelectedMatch(m);setModal('match')}} onLive={startLiveMatch} onCard={setCardMatch}/>}
           {tab === 'Copia de seguridad' && <BackupView onRestored={load}/>}
         </div>
       </main>
 
       {modal === 'event' && <EventModal onClose={()=>setModal(null)} onSaved={()=>{setModal(null);load()}}/>}
       {modal === 'player' && <PlayerModal player={editingPlayer} onClose={()=>{setModal(null);setEditingPlayer(null)}} onSaved={()=>{setModal(null);setEditingPlayer(null);load()}}/>}
-      {modal === 'match' && <MatchModal match={selectedMatch} players={players} teams={teams} events={events} onClose={()=>{setModal(null);setSelectedMatch(null)}} onSaved={()=>{setModal(null);setSelectedMatch(null);load()}}/>}
+      {modal === 'match' && <MatchModal match={selectedMatch} players={players} teams={teams} events={events} onStartLive={startLiveMatch} onClose={()=>{setModal(null);setSelectedMatch(null)}} onSaved={()=>{setModal(null);setSelectedMatch(null);load()}}/>}
       {selectedPlayer && <PlayerProfileModal player={selectedPlayer} onClose={()=>setSelectedPlayer(null)}/>}
       {cardMatch && <MatchCardModal match={cardMatch} onClose={()=>setCardMatch(null)}/>}
       {syncPlan&&<SyncConflictModal plan={syncPlan} choices={syncChoices} onChoose={(key,choice)=>setSyncChoices(current=>({...current,[key]:choice}))} onApply={()=>void manualSync(syncChoices)} onClose={()=>{setSyncPlan(null);setSyncChoices({})}} busy={syncing}/>}
+      {liveMatch&&<LiveMatchScreen match={liveMatch} players={players} onCancel={()=>setLiveMatch(null)} onComplete={finished=>{setLiveMatch(null);setCardMatch(finished);void load()}}/>}
     </div>
   )
 }
@@ -239,7 +253,7 @@ function DashboardView({ dashboard, events, matches, setTab, openMatch }: { dash
     <div className="card p-5"><h2 className="display mb-5 font-extrabold">Próximos partidos</h2><div className="space-y-2">{matches.filter(m=>m.status!=='FINALIZADO').slice(0,5).map(m=><button key={m.id} onClick={()=>openMatch(m)} className="flex w-full items-center justify-between rounded-xl border border-white/[0.055] p-3 text-left hover:bg-white/[0.025]"><div><p className="text-sm font-bold">{m.home_name??'Por definir'} <span className="text-slate-600">vs</span> {m.away_name??'Por definir'}</p><p className="mt-1 text-xs text-slate-500">{m.round_name}</p></div><ChevronRight size={16} className="text-slate-600"/></button>)}</div></div></section></>
 }
 
-function CompetitionsView({ events, players, onChanged, onCard }: { events:EventRow[]; players:Player[]; onChanged:()=>void; onCard:(m:Match)=>void }) {
+function CompetitionsView({ events, players, onChanged, onCard, onStartLive }: { events:EventRow[]; players:Player[]; onChanged:()=>void; onCard:(m:Match)=>void; onStartLive:(match:Match)=>void }) {
   const [selected, setSelected] = useState<number|null>(null)
   const [detail, setDetail] = useState<any>(null)
   const [standings, setStandings] = useState<Standing[]>([])
@@ -254,18 +268,18 @@ function CompetitionsView({ events, players, onChanged, onCard }: { events:Event
     await api(`/events/${selected}/generate-fixtures`,{method:'POST',body:JSON.stringify({event_id:selected})})
     await openEvent(selected);onChanged()
   }
-  if (selected && detail) return <CompetitionDetail event={detail.event} detail={detail} standings={standings} players={players} loading={loading} onBack={()=>setSelected(null)} onGenerate={generate} onRefresh={()=>openEvent(selected)} onChanged={onChanged} onCard={onCard}/>
+  if (selected && detail) return <CompetitionDetail event={detail.event} detail={detail} standings={standings} players={players} loading={loading} onBack={()=>setSelected(null)} onGenerate={generate} onRefresh={()=>openEvent(selected)} onChanged={onChanged} onCard={onCard} onStartLive={onStartLive}/>
   return <><PageTitle eyebrow="Competición" title="Competiciones" subtitle="Ligas, eliminatorias y americanos"/><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{events.map(e=><button key={e.id} onClick={()=>openEvent(e.id)} className="card group p-5 text-left transition hover:-translate-y-0.5 hover:border-[#dfff73]/25"><div className="flex justify-between"><div className={`grid h-12 w-12 place-items-center rounded-xl ${e.sport==='PADEL'?'bg-violet-400/10 text-violet-300':'bg-sky-400/10 text-sky-300'}`}><Trophy size={20}/></div><span className="status-dot">{e.status}</span></div><h3 className="display mt-5 text-xl font-extrabold">{e.name}</h3><p className="mt-1 text-sm text-slate-500">{e.sport==='PADEL'?'Pádel':'Fútbol 7'} · {e.format.split('_').join(' ')}</p><div className="mt-5 flex gap-5 border-t border-white/[0.06] pt-4 text-xs text-slate-400"><span><b className="text-white">{e.team_count}</b> equipos</span><span><b className="text-white">{e.match_count}</b> partidos</span></div></button>)}</div></>
 }
 
-function CompetitionDetail({ event, detail, standings, players, loading, onBack, onGenerate, onRefresh, onChanged, onCard }: { event:any; detail:any; standings:Standing[]; players:Player[]; loading:boolean; onBack:()=>void; onGenerate:()=>Promise<void>; onRefresh:()=>Promise<void>; onChanged:()=>void; onCard:(m:Match)=>void }) {
+function CompetitionDetail({ event, detail, standings, players, loading, onBack, onGenerate, onRefresh, onChanged, onCard, onStartLive }: { event:any; detail:any; standings:Standing[]; players:Player[]; loading:boolean; onBack:()=>void; onGenerate:()=>Promise<void>; onRefresh:()=>Promise<void>; onChanged:()=>void; onCard:(m:Match)=>void; onStartLive:(match:Match)=>void }) {
   const [acta, setActa] = useState<Match|null>(null)
   const matches:Match[]=detail.matches.map((m:any)=>({...m,sport:event.sport,home_name:m.home_name,away_name:m.away_name}))
   return <><button onClick={onBack} className="mb-5 flex items-center gap-2 text-sm font-bold text-slate-500 hover:text-white"><ArrowLeft size={16}/>Todas las competiciones</button><div className="mb-6 flex flex-wrap items-end justify-between gap-4"><PageTitle eyebrow={`${event.sport==='PADEL'?'Pádel':'Fútbol 7'} · ${event.format.split('_').join(' ')}`} title={event.name}/><button onClick={onGenerate} disabled={loading} className="btn-primary"><RefreshCcw size={16}/>Generar calendario</button></div>
     {event.format==='LIGA' && <><LeagueTable standings={standings}/><MatchList matches={matches} onOpen={setActa} onCard={onCard}/></>}
     {event.format==='ELIMINATORIA' && <Bracket matches={matches} onOpen={setActa}/>}
     {event.format==='AMERICANO_PADEL' && <Americano eventId={event.id} matches={matches} onOpen={setActa}/>}
-    {acta&&<MatchModal match={acta} players={players} teams={detail.teams} events={[event]} onClose={()=>setActa(null)} onSaved={()=>{setActa(null);onRefresh();onChanged()}}/>}
+    {acta&&<MatchModal match={acta} players={players} teams={detail.teams} events={[event]} onStartLive={onStartLive} onClose={()=>setActa(null)} onSaved={()=>{setActa(null);onRefresh();onChanged()}}/>}
   </>
 }
 
@@ -356,8 +370,8 @@ function PlayersView({ players,onChanged,onOpen,onEdit }: { players:Player[];onC
   return <><PageTitle eyebrow="Plantilla" title="Jugadores" subtitle="ELO, deporte y posición preferida"/><div className="card overflow-x-auto"><table className="w-full min-w-[700px] text-left"><thead className="border-b border-white/[0.06] text-[10px] uppercase tracking-wider text-slate-600"><tr><th className="px-5 py-4">Jugador</th><th className="px-5 py-4">Deporte</th><th className="px-5 py-4">Posición / lado</th><th className="px-5 py-4 text-right">ELO</th><th className="px-5 py-4"></th></tr></thead><tbody>{players.map(p=><tr key={p.id} className="border-b border-white/[0.04] last:border-0"><td className="px-5 py-4"><button onClick={()=>onOpen(p)} className="flex items-center gap-3 text-left"><div className="grid h-10 w-10 place-items-center rounded-full bg-white/[0.06] text-xs font-extrabold text-[#dfff73]">{p.name.split(' ').map(n=>n[0]).join('').slice(0,2)}</div><div><b className="hover:text-[#dfff73]">{p.name}</b>{p.nickname&&<p className="text-xs text-slate-600">"{p.nickname}"</p>}</div></button></td><td className="px-5 py-4 text-sm">{p.preferred_sport==='PADEL'?'Pádel':'Fútbol 7'}</td><td className="px-5 py-4 text-sm text-slate-500">{p.position??'—'}</td><td className="px-5 py-4 text-right"><span className="rounded-lg bg-[#dfff73]/10 px-2.5 py-1.5 font-extrabold text-[#dfff73]">{p.elo}</span></td><td className="px-5 py-4 text-right"><div className="flex justify-end gap-2"><button aria-label={`Editar ${p.name}`} onClick={()=>onEdit(p)} className="grid h-10 w-10 place-items-center rounded-lg text-slate-500 hover:bg-white/[0.06] hover:text-[#dfff73]"><Pencil size={16}/></button><button aria-label={`Eliminar ${p.name}`} onClick={()=>remove(p.id)} className="grid h-10 w-10 place-items-center rounded-lg text-slate-600 hover:bg-red-500/10 hover:text-red-400"><X size={16}/></button></div></td></tr>)}</tbody></table></div></>
 }
 
-function MatchesView({ matches,onOpen,onCard }: { matches:Match[];onOpen:(m:Match)=>void;onCard:(m:Match)=>void }) {
-  return <><PageTitle eyebrow="Calendario" title="Partidos" subtitle="Actas, resultados y estadísticas"/><div className="grid min-w-0 gap-3">{matches.map(m=><div key={m.id} className="card flex min-w-0 items-center justify-between gap-3 p-5"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name} · {m.event_name??'Partido suelto'}</p><h3 className="mt-2 truncate font-bold">{m.home_name??'Por definir'} <span className="mx-2 text-slate-600">vs</span> {m.away_name??'Visitante'}</h3></button><div className="ml-auto flex shrink-0 items-center gap-3">{m.status==='FINALIZADO'?<><b className="text-xl">{m.home_score}-{m.away_score}</b><button title="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-[#dfff73]/15 bg-[#dfff73]/10 text-[#dfff73]"><Share2 size={16}/></button></>:<span className="status-dot shrink-0">{m.status}</span>}</div></div>)}</div></>
+function MatchesView({ matches,onOpen,onLive,onCard }: { matches:Match[];onOpen:(m:Match)=>void;onLive:(m:Match)=>void;onCard:(m:Match)=>void }) {
+  return <><PageTitle eyebrow="Calendario" title="Partidos" subtitle="Actas, resultados y estadísticas"/><div className="grid min-w-0 gap-3">{matches.map(m=><div key={m.id} className="card flex min-w-0 items-center justify-between gap-3 p-3 sm:p-5"><button onClick={()=>onOpen(m)} className="min-w-0 flex-1 text-left"><p className="text-[10px] font-bold uppercase tracking-wider text-slate-600">{m.round_name} · {m.event_name??'Partido suelto'}</p><h3 className="mt-2 truncate text-sm font-bold sm:text-base">{m.home_name??'Por definir'} <span className="mx-1 text-slate-600">vs</span> {m.away_name??'Visitante'}</h3></button><div className="ml-auto flex shrink-0 items-center gap-2">{m.status==='FINALIZADO'?<><b className="text-lg sm:text-xl">{m.home_score}-{m.away_score}</b><button aria-label="Compartir tarjeta" onClick={()=>onCard(m)} className="grid h-11 w-11 shrink-0 place-items-center rounded-lg border border-[#dfff73]/15 bg-[#dfff73]/10 text-[#dfff73]"><Share2 size={16}/></button></>:<><span className="hidden status-dot sm:inline-flex">{m.status}</span><button aria-label={`Iniciar ${m.home_name??'partido'} en directo`} onClick={()=>onLive(m)} className="flex min-h-11 items-center gap-1.5 rounded-lg bg-[#dfff73] px-3 text-xs font-extrabold text-[#10130b]"><Timer size={15}/><span className="hidden sm:inline">Directo</span></button></>}</div></div>)}</div></>
 }
 
 function ModalShell({ title, subtitle, onClose, children }: { title:string;subtitle:string;onClose:()=>void;children:ReactNode }) {
@@ -376,7 +390,7 @@ function PlayerModal({ player,onClose,onSaved }: { player:Player|null;onClose:()
   return <ModalShell title={player?'Editar jugador':'Nuevo jugador'} subtitle={player?'Actualiza los datos de la plantilla':'Añade un perfil a la plantilla'} onClose={onClose}><form onSubmit={submit} className="mt-6 grid gap-4 sm:grid-cols-2"><label className="field sm:col-span-2">Nombre<input required value={name} onChange={e=>setName(e.target.value)} placeholder="Nombre completo"/></label><label className="field">Apodo<input value={nickname} onChange={e=>setNickname(e.target.value)} placeholder='Ej. "El Muralla"'/></label><label className="field">ELO<input type="number" min="1" max="100" value={elo} onChange={e=>setElo(e.target.value)}/></label><label className="field">Deporte<select value={sport} onChange={e=>setSport(e.target.value as Sport)}><option value="PADEL">Pádel</option><option value="FUTBOL7">Fútbol 7</option></select></label><label className="field">Posición / lado<input value={position} onChange={e=>setPosition(e.target.value)} placeholder={sport==='PADEL'?'Drive / Revés':'Portero / Defensa / Medio / Delantero'}/></label><button disabled={saving} className="btn-primary sm:col-span-2 justify-center py-3">{saving?'Guardando...':player?'Guardar cambios':'Crear jugador'}</button></form></ModalShell>
 }
 
-function MatchModal({ match,players,teams,events,onClose,onSaved }: { match:Match|null;players:Player[];teams:Team[]|any[];events:EventRow[]|any[];onClose:()=>void;onSaved:()=>void }) {
+function MatchModal({ match,players,teams,events,onClose,onSaved,onStartLive }: { match:Match|null;players:Player[];teams:Team[]|any[];events:EventRow[]|any[];onClose:()=>void;onSaved:()=>void;onStartLive:(match:Match)=>void }) {
   const [round,setRound]=useState(match?.round_name??'Jornada 1')
   const [eventId,setEventId]=useState(String(match?.event_id??events[0]?.id??''))
   const [home,setHome]=useState(String(match?.home_team_id??teams[0]?.id??''))
@@ -405,7 +419,7 @@ function MatchModal({ match,players,teams,events,onClose,onSaved }: { match:Matc
   return <ModalShell title={match?'Registrar acta':'Nuevo partido'} subtitle={match?'Resultado, estadísticas y MVP':'Programa un encuentro'} onClose={onClose}><form onSubmit={submit} className="mt-6 space-y-5">
     {!match&&<div className="grid gap-4 sm:grid-cols-2"><label className="field">Ronda<input required value={round} onChange={e=>setRound(e.target.value)}/></label><label className="field">Competición<select value={eventId} onChange={e=>setEventId(e.target.value)}><option value="">Partido suelto</option>{events.map(e=><option key={e.id} value={e.id}>{e.name}</option>)}</select></label><label className="field">Local<select value={home} onChange={e=>setHome(e.target.value)}><option value="">Por definir</option>{teams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label><label className="field">Visitante<select value={away} onChange={e=>setAway(e.target.value)}><option value="">Por definir</option>{teams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label></div>}
     {match&&<><div className="rounded-xl border border-white/[0.07] bg-black/10 p-4"><div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 text-center"><div><p className="mb-3 text-xs font-bold text-slate-500">LOCAL</p><b>{match.home_name??'Por definir'}</b></div><div className="flex items-center gap-2"><input aria-label="Marcador local" type="number" min="0" value={homeScore} onChange={e=>setHomeScore(e.target.value)} className="score-input"/><span className="text-slate-600">—</span><input aria-label="Marcador visitante" type="number" min="0" value={awayScore} onChange={e=>setAwayScore(e.target.value)} className="score-input"/></div><div><p className="mb-3 text-xs font-bold text-slate-500">VISITANTE</p><b>{match.away_name??'Por definir'}</b></div></div></div><div className="grid gap-4 sm:grid-cols-2"><label className="field">Marcador deportivo<input value={sportScore} onChange={e=>setSportScore(e.target.value)} placeholder="Ej. 6-3, 6-4"/></label><label className="field">Jugador MVP<select value={mvp} onChange={e=>setMvp(e.target.value)}><option value="">Seleccionar MVP</option>{players.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></div><div><p className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-500">Estadísticas individuales</p><div className="max-h-48 space-y-1 overflow-y-auto">{players.map(p=><div key={p.id} className="grid grid-cols-[1fr_58px_58px_58px] items-center gap-2 rounded-lg px-2 py-2 hover:bg-white/[0.025]"><span className="truncate text-sm font-semibold">{p.name}</span><label className="text-center text-[9px] text-slate-600">Goles<input type="number" min="0" value={stats[p.id]?.goals??0} onChange={e=>setStat(p.id,'goals',Number(e.target.value))} className="stat-input"/></label><label className="text-center text-[9px] text-slate-600">Asist.<input type="number" min="0" value={stats[p.id]?.assists??0} onChange={e=>setStat(p.id,'assists',Number(e.target.value))} className="stat-input"/></label><label className="text-center text-[9px] text-slate-600">Puntos<input type="number" min="0" value={stats[p.id]?.points??0} onChange={e=>setStat(p.id,'points',Number(e.target.value))} className="stat-input"/></label></div>)}</div></div></>}
-    <button disabled={saving} className="btn-primary w-full justify-center py-3">{saving?'Guardando...':match?'Guardar resultado y actualizar ELO':'Crear partido'}</button>
+    <div className="grid gap-3 sm:grid-cols-2"><button disabled={saving} className="btn-primary min-h-12 w-full justify-center py-3">{saving?'Guardando...':match?'Guardar resultado y actualizar ELO':'Crear partido'}</button>{match&&match.status!=='FINALIZADO'&&<button type="button" onClick={()=>onStartLive(match)} className="flex min-h-12 items-center justify-center gap-2 rounded-xl border border-[#dfff73]/25 px-4 text-sm font-extrabold text-[#dfff73]"><Timer size={17}/>Abrir partido en directo</button>}</div>
   </form></ModalShell>
 }
 
@@ -467,6 +481,17 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
     setBusy(true);setFeedback('')
     try{
       const url=await capture()
+      if(isNativePlatform()){
+        await shareNativeFile({
+          filename:`matchday-${match.id}.png`,
+          data:url.slice(url.indexOf(',')+1),
+          encoding:'base64',
+          title:'Guardar MatchDay Card',
+          text:`${match.home_name??'Local'} ${match.home_score} — ${match.away_score} ${match.away_name??'Visitante'}`,
+        })
+        setFeedback('Tarjeta preparada. Elige dónde compartirla o guardarla.')
+        return
+      }
       const link=document.createElement('a');link.download=`matchday-${match.id}.png`;link.href=url;link.click()
       setFeedback('PNG descargada correctamente')
     }catch{setFeedback('No se pudo generar la imagen. Inténtalo de nuevo.')}
@@ -489,6 +514,18 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
   const share=async()=>{
     setBusy(true);setFeedback('')
     try {
+      if(isNativePlatform()){
+        const url=await capture()
+        await shareNativeFile({
+          filename:`matchday-${match.id}.png`,
+          data:url.slice(url.indexOf(',')+1),
+          encoding:'base64',
+          title:'MatchDay Pro',
+          text:`${match.home_name??'Local'} ${match.home_score} — ${match.away_score} ${match.away_name??'Visitante'}`,
+        })
+        setFeedback('Tarjeta compartida.')
+        return
+      }
       if (!navigator.share) {
         setFeedback('Compartir no está disponible en este navegador; se ofrece la copia o descarga.')
         await copy()
@@ -509,6 +546,8 @@ function MatchCardModal({ match,onClose }: { match:Match;onClose:()=>void }) {
     } catch(err) {
       if(err instanceof DOMException&&err.name==='AbortError') {
         setFeedback('Compartir cancelado.')
+      } else if(isNativePlatform()) {
+        setFeedback('No se pudo abrir la hoja nativa de compartir.')
       } else {
         setFeedback('No se pudo compartir directamente; descargando la tarjeta.')
         await download()
@@ -589,7 +628,19 @@ function BackupView({ onRestored }: { onRestored:()=>void }) {
     setBusy(true);setFeedback('')
     try {
       const backupData=await api<any>('/backup')
-      const file=new Blob([JSON.stringify(backupData,null,2)],{type:'application/json'})
+      const contents=JSON.stringify(backupData,null,2)
+      if(isNativePlatform()){
+        await shareNativeFile({
+          filename:`matchday-backup-${new Date().toISOString().slice(0,10)}.json`,
+          data:contents,
+          encoding:'utf8',
+          title:'Copia de seguridad MatchDay Pro',
+          text:'Copia de seguridad de MatchDay Pro en formato JSON.',
+        })
+        setFeedback('Copia preparada. Elige dónde compartirla o guardarla.')
+        return
+      }
+      const file=new Blob([contents],{type:'application/json'})
       const url=URL.createObjectURL(file)
       const link=document.createElement('a')
       link.href=url;link.download=`matchday-backup-${new Date().toISOString().slice(0,10)}.json`;link.click()

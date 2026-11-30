@@ -28,7 +28,7 @@ const now = () => new Date().toISOString()
 const localMutationTables = [
   localDb.players, localDb.events, localDb.teams, localDb.teamMembers,
   localDb.eventParticipants, localDb.matches, localDb.matchStats,
-  localDb.eloHistory, localDb.meta, localDb.syncQueue,
+  localDb.eloHistory, localDb.liveEvents, localDb.meta, localDb.syncQueue,
 ]
 
 async function mutate<T>(method: string, path: string, body: unknown, action: () => Promise<T>): Promise<T> {
@@ -171,6 +171,8 @@ async function removeEvent(eventId: number): Promise<void> {
   await localDb.eloHistory.where('match_id').anyOf(matchIds).delete()
   await localDb.matchStats.where('match_id').anyOf(matchIds).delete()
   await localDb.matches.where('event_id').equals(eventId).delete()
+  await localDb.liveEvents.where('match_id').anyOf(matchIds).delete()
+  await localDb.liveSessions.bulkDelete(matchIds)
   await localDb.teamMembers.where('team_id').anyOf(teamIds).delete()
   await localDb.teams.where('event_id').equals(eventId).delete()
   await localDb.eventParticipants.where('event_id').equals(eventId).delete()
@@ -519,7 +521,17 @@ function parseBackup(input: unknown): BackupData {
     }
     keys.history.add(key)
   }
-  return data
+  const liveEventIds = new Set<string>()
+  for (const row of data.live_events ?? []) {
+    if (typeof row.id !== 'string' || liveEventIds.has(row.id) || !keys.matches.has(row.match_id) ||
+      (row.player_id !== null && !keys.players.has(row.player_id)) ||
+      !['GOAL','ASSIST','YELLOW_CARD','RED_CARD','GAME','SET'].includes(row.kind) ||
+      !['home','away'].includes(row.side) || !Number.isSafeInteger(row.elapsed_seconds) || row.elapsed_seconds < 0) {
+      throw new Error('La copia contiene acciones en directo inválidas')
+    }
+    liveEventIds.add(row.id)
+  }
+  return { ...data, live_events:data.live_events??[] }
 }
 
 async function write(path: string, method: string, body: Record<string, unknown>): Promise<unknown> {
@@ -598,6 +610,8 @@ async function write(path: string, method: string, body: Record<string, unknown>
         await localDb.eventParticipants.where('player_id').equals(id).delete()
         await localDb.matchStats.where('player_id').equals(id).delete()
         await localDb.eloHistory.where('player_id').equals(id).delete()
+        const liveActions=await localDb.liveEvents.filter(event=>event.player_id===id).toArray()
+        await localDb.liveEvents.bulkPut(liveActions.map(event=>({...event,player_id:null})))
         const affected = await localDb.matches.filter(match => match.mvp_player_id === id).toArray()
         await Promise.all(affected.map(match => localDb.matches.update(match.id,{mvp_player_id:null})))
         return undefined
@@ -656,6 +670,8 @@ async function write(path: string, method: string, body: Record<string, unknown>
         await localDb.matches.delete(id)
         await localDb.matchStats.where('match_id').equals(id).delete()
         await localDb.eloHistory.where('match_id').equals(id).delete()
+        await localDb.liveEvents.where('match_id').equals(id).delete()
+        await localDb.liveSessions.delete(id)
         return undefined
       }
       if (current.status === 'FINALIZADO') throw new Error('Un resultado finalizado no se puede editar')
@@ -733,6 +749,7 @@ const mergeKeys: Record<keyof BackupData, (row: Record<string, unknown>) => stri
   matches:row => String(row.id),
   match_stats:row => `${row.match_id}:${row.player_id}`,
   elo_history:row => `${row.player_id}:${row.match_id}`,
+  live_events:row => String(row.id),
 }
 
 function semanticRow(table: keyof BackupData, row: Record<string, unknown> | undefined): string | null {
@@ -749,6 +766,7 @@ function rowLabel(table: keyof BackupData, row: Record<string, unknown>): string
   if (table === 'event_participants') return `Participante de competición ${row.event_id}`
   if (table === 'match_stats') return `Estadística del partido ${row.match_id}`
   if (table === 'elo_history') return `Historial ELO · partido ${row.match_id}`
+  if (table === 'live_events') return `Acción del partido ${row.match_id}`
   return `Registro ${String(row.id ?? '')}`
 }
 
@@ -818,6 +836,9 @@ export async function synchronizeLocalData(
     const remote = await response.json() as LocalBackup
     if (!isLocalBackup(remote)) throw new Error('El servidor devolvió una copia con formato inválido')
     if (!remote.revision) throw new Error('El servidor no admite sincronización segura; actualiza el backend')
+    if (!Array.isArray(remote.data.live_events)) {
+      throw new Error('Actualiza el backend para sincronizar las cronologías de partidos en directo.')
+    }
     const [base,local] = await Promise.all([getSyncBase(),getLocalBackup()])
     activePlan = planBackupMerge(base,local,remote)
   }

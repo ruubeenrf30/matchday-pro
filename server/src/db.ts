@@ -96,5 +96,17 @@ export function initializeDatabase(database: Database.Database = db) {
       FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE CASCADE,
       FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS live_events (
+      id TEXT PRIMARY KEY,
+      match_id INTEGER NOT NULL,
+      kind TEXT NOT NULL CHECK(kind IN ('GOAL','ASSIST','YELLOW_CARD','RED_CARD','GAME','SET')),
+      side TEXT NOT NULL CHECK(side IN ('home','away')),
+      player_id INTEGER,
+      period TEXT NOT NULL,
+      elapsed_seconds INTEGER NOT NULL CHECK(elapsed_seconds >= 0),
+      created_at TEXT NOT NULL,
+      FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE,
+      FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE SET NULL
+    );
   `)
 }

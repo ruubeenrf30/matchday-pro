@@ -9,6 +9,10 @@
   "scripts": {
     "dev": "concurrently -k -n API,WEB -c green,cyan \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm run build -w server && npm run build -w client",
+    "build:mobile": "npm run build -w client && npm run cap:sync -w client",
+    "cap:sync": "npm run cap:sync -w client",
+    "open:android": "npm run open:android -w client",
+    "open:ios": "npm run open:ios -w client",
     "seed": "npm run seed -w server",
     "start": "npm run start -w server",
     "test": "vitest run",

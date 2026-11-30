@@ -12,6 +12,7 @@ import {
   resolveBackupConflicts,
   synchronizeLocalData,
 } from './localApi'
+import { addLiveEvent, getLiveEvents, resetCurrentLiveSet, saveLiveSession, undoLastLiveEvent } from './liveMatchStore'
 
 describe('offline data layer', () => {
   beforeEach(async () => {
@@ -33,6 +34,34 @@ describe('offline data layer', () => {
       expect.arrayContaining([expect.objectContaining({ name:'Liga de Viernes' })]),
     )
     await expect(initializeAppData('/api')).resolves.toBe('existing')
+  })
+
+  it('persists live match actions and timer preferences locally with undo in the sync queue', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
+    await initializeAppData('/api')
+    const event=await addLiveEvent({
+      match_id:1,kind:'GOAL',side:'home',player_id:1,period:'1.ª parte',elapsed_seconds:347,
+    })
+    await saveLiveSession({
+      match_id:1,period:'1.ª parte',elapsed_seconds:347,half_minutes:25,
+      extra_time:true,penalties:false,point_rule:'golden',
+    })
+    expect(await getLiveEvents(1)).toEqual([expect.objectContaining({id:event.id,elapsed_seconds:347})])
+    expect(await localDb.liveSessions.get(1)).toMatchObject({elapsed_seconds:347,extra_time:true})
+    expect(await getPendingSyncCount()).toBe(1)
+
+    await expect(undoLastLiveEvent(1)).resolves.toMatchObject({id:event.id})
+    expect(await getLiveEvents(1)).toEqual([])
+    expect(await getPendingSyncCount()).toBe(2)
+
+    await addLiveEvent({match_id:1,kind:'GAME',side:'home',player_id:null,period:'Partido',elapsed_seconds:400})
+    await addLiveEvent({match_id:1,kind:'GAME',side:'away',player_id:null,period:'Partido',elapsed_seconds:430})
+    await addLiveEvent({match_id:1,kind:'SET',side:'home',player_id:null,period:'Partido',elapsed_seconds:500})
+    await addLiveEvent({match_id:1,kind:'GAME',side:'away',player_id:null,period:'Partido',elapsed_seconds:520})
+    const reset=await resetCurrentLiveSet(1)
+    expect(reset).toHaveLength(1)
+    expect(await getLiveEvents(1)).toHaveLength(3)
+    expect(await getPendingSyncCount()).toBe(7)
   })
 
   it('generates local league fixtures and stores match results, ELO, and pending operations', async () => {

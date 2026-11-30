@@ -1,4 +1,5 @@
 import Dexie, { type Table } from 'dexie'
+import { Capacitor } from '@capacitor/core'
 
 export type Sport = 'PADEL' | 'FUTBOL7'
 export type PlayerRecord = {
@@ -65,6 +66,26 @@ export type EloHistoryRecord = {
   delta: number
   created_at: string
 }
+export type LiveEventKind = 'GOAL' | 'ASSIST' | 'YELLOW_CARD' | 'RED_CARD' | 'GAME' | 'SET'
+export type LiveEventRecord = {
+  id: string
+  match_id: number
+  kind: LiveEventKind
+  side: 'home' | 'away'
+  player_id: number | null
+  period: string
+  elapsed_seconds: number
+  created_at: string
+}
+export type LiveSessionRecord = {
+  match_id: number
+  period: string
+  elapsed_seconds: number
+  half_minutes: number
+  extra_time: boolean
+  penalties: boolean
+  point_rule: 'golden' | 'advantage'
+}
 export type BackupData = {
   players: PlayerRecord[]
   events: EventRecord[]
@@ -74,6 +95,7 @@ export type BackupData = {
   matches: MatchRecord[]
   match_stats: MatchStatRecord[]
   elo_history: EloHistoryRecord[]
+  live_events: LiveEventRecord[]
 }
 export type LocalBackup = { version: 1; exportedAt: string; revision?: string; data: BackupData }
 export type SyncQueueItem = {
@@ -94,6 +116,8 @@ class MatchdayLocalDatabase extends Dexie {
   matches!: Table<MatchRecord, number>
   matchStats!: Table<MatchStatRecord, number>
   eloHistory!: Table<EloHistoryRecord, number>
+  liveEvents!: Table<LiveEventRecord, string>
+  liveSessions!: Table<LiveSessionRecord, number>
   meta!: Table<MetaRecord, string>
   syncQueue!: Table<SyncQueueItem, number>
 
@@ -111,6 +135,20 @@ class MatchdayLocalDatabase extends Dexie {
       meta: '&key',
       syncQueue: '++id,created_at,path',
     })
+    this.version(2).stores({
+      players: 'id,name,preferred_sport',
+      events: 'id,name,sport,format',
+      teams: 'id,event_id,sport,name',
+      teamMembers: '&id,team_id,player_id,&[team_id+player_id]',
+      eventParticipants: '&id,event_id,team_id,player_id',
+      matches: 'id,event_id,status,home_team_id,away_team_id',
+      matchStats: 'id,match_id,player_id,&[match_id+player_id]',
+      eloHistory: 'id,player_id,match_id,&[player_id+match_id]',
+      liveEvents: '&id,match_id,created_at',
+      liveSessions: '&match_id',
+      meta: '&key',
+      syncQueue: '++id,created_at,path',
+    })
   }
 }
 
@@ -118,17 +156,20 @@ export const localDb = new MatchdayLocalDatabase()
 const tableNames = [
   'players', 'events', 'teams', 'team_members', 'event_participants',
   'matches', 'match_stats', 'elo_history',
+  'live_events',
 ] as const
 
 export function isLocalBackup(value: unknown): value is LocalBackup {
   if (!value || typeof value !== 'object') return false
   const backup = value as Partial<LocalBackup>
+  const requiredTables=tableNames.filter(name=>name!=='live_events')
   return backup.version === 1 && !!backup.data &&
-    tableNames.every(name => Array.isArray(backup.data?.[name]))
+    requiredTables.every(name => Array.isArray(backup.data?.[name])) &&
+    (backup.data.live_events===undefined||Array.isArray(backup.data.live_events))
 }
 
 export async function getLocalBackup(): Promise<LocalBackup> {
-  const [players, events, teams, teamMembers, eventParticipants, matches, matchStats, eloHistory] =
+  const [players, events, teams, teamMembers, eventParticipants, matches, matchStats, eloHistory, liveEvents] =
     await Promise.all([
       localDb.players.toArray(),
       localDb.events.toArray(),
@@ -138,6 +179,7 @@ export async function getLocalBackup(): Promise<LocalBackup> {
       localDb.matches.toArray(),
       localDb.matchStats.toArray(),
       localDb.eloHistory.toArray(),
+      localDb.liveEvents.toArray(),
     ])
   return {
     version: 1,
@@ -151,6 +193,7 @@ export async function getLocalBackup(): Promise<LocalBackup> {
       matches,
       match_stats: matchStats,
       elo_history: eloHistory,
+      live_events: liveEvents,
     },
   }
 }
@@ -167,6 +210,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
       localDb.matches,
       localDb.matchStats,
       localDb.eloHistory,
+      localDb.liveEvents,
     ],
     async () => {
       await Promise.all([
@@ -178,6 +222,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
         localDb.matches.clear(),
         localDb.matchStats.clear(),
         localDb.eloHistory.clear(),
+        localDb.liveEvents.clear(),
       ])
       await Promise.all([
         localDb.players.bulkPut(data.players),
@@ -194,6 +239,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
         localDb.matches.bulkPut(data.matches),
         localDb.matchStats.bulkPut(data.match_stats),
         localDb.eloHistory.bulkPut(data.elo_history),
+        localDb.liveEvents.bulkPut(data.live_events ?? []),
       ])
     },
   )
@@ -225,23 +271,26 @@ export async function initializeLocalDatabase(apiBase: string): Promise<'server'
     return 'existing'
   }
 
-  try {
-    const response = await fetch(`${apiBase}/backup`, {
-      cache: 'no-store',
-      signal: AbortSignal.timeout(2500),
-    })
-    if (response.ok) {
-      const backup: unknown = await response.json()
-      if (isLocalBackup(backup)) {
-        await replaceLocalData(backup.data)
-        await setSyncBase(backup)
-        await localDb.meta.put({ key: 'nextId', value: Math.floor(Date.now() * 1000) })
-        await localDb.meta.put({ key: 'initialized', value: true })
-        return 'server'
+  if (!(Capacitor.isNativePlatform() && apiBase === '/api')) {
+    try {
+      const response = await fetch(`${apiBase}/backup`, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(2500),
+      })
+      if (response.ok) {
+        const backup: unknown = await response.json()
+        if (isLocalBackup(backup)) {
+          const normalized={...backup,data:{...backup.data,live_events:backup.data.live_events??[]}}
+          await replaceLocalData(normalized.data)
+          await setSyncBase(normalized)
+          await localDb.meta.put({ key: 'nextId', value: Math.floor(Date.now() * 1000) })
+          await localDb.meta.put({ key: 'initialized', value: true })
+          return 'server'
+        }
       }
+    } catch {
+      // The local seed is the first-run fallback when the server is unavailable.
     }
-  } catch {
-    // The local seed is the first-run fallback when the server is unavailable.
   }
 
   await replaceLocalData(createOfflineSeed())
@@ -299,6 +348,7 @@ function createOfflineSeed(): BackupData {
       { id:3, match_id:2, player_id:7, goals:0, assists:0, yellow_cards:0, red_cards:0, points_won:10 },
     ],
     elo_history: [],
+    live_events: [],
   }
 }
 

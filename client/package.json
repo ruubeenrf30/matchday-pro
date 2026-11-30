@@ -5,14 +5,26 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:mobile": "npm run build && npm run cap:sync",
+    "cap:sync": "cap sync",
+    "open:android": "cap open android",
+    "open:ios": "cap open ios"
   },
   "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
+    "@capacitor/filesystem": "^7.1.9",
+    "@capacitor/ios": "^7.6.11",
+    "@capacitor/share": "^7.0.4",
+    "@capacitor/splash-screen": "^7.0.5",
+    "@capacitor/status-bar": "^7.0.6",
     "dexie": "^4.4.7",
     "html-to-image": "^1.11.13",
     "recharts": "^3.11.3"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.6.11",
     "vite-plugin-pwa": "^2.0.0"
   }
 }
