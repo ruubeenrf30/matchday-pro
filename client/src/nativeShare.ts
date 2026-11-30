@@ -6,6 +6,10 @@ export function isNativePlatform(): boolean {
   return Capacitor.isNativePlatform()
 }
 
+export async function shareNativeText(title: string, text: string): Promise<void> {
+  await Share.share({ title, text, dialogTitle: title })
+}
+
 export async function shareNativeFile(options: {
   filename: string
   data: string

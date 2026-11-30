@@ -13,7 +13,6 @@
     "cap:sync": "npm run cap:sync -w client",
     "open:android": "npm run open:android -w client",
     "open:ios": "npm run open:ios -w client",
-    "seed": "npm run seed -w server",
     "start": "npm run start -w server",
     "test": "vitest run",
     "test:watch": "vitest"

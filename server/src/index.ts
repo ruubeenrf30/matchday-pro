@@ -118,13 +118,25 @@ const backupSchema = z.object({
       period:z.string().min(1).max(40), elapsed_seconds:z.number().int().min(0),
       created_at:z.string().datetime(),
     }).strict()).max(1000000).optional(),
+    season_archives: z.array(z.object({
+      id:z.string().uuid(), source_event_id:backupId,
+      name:z.string().min(2).max(100), sport, format:z.enum(['LIGA','ELIMINATORIA','AMERICANO_PADEL']),
+      started_at:z.string().datetime(), ended_at:z.string().datetime(),
+      podium:z.array(z.object({
+        rank:z.number().int().min(1).max(3), team_id:backupId, name:z.string().min(1).max(100),
+        points:z.number().int().min(0), goal_difference:z.number().int(),
+      }).strict()).max(3),
+      next_event_id:backupId.nullable(),
+    }).strict()).max(10000).optional(),
   }).strict(),
 }).strict()
 
-const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history','live_events'] as const
+const backupTables = ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history','live_events','season_archives'] as const
 function readBackupData() {
   return Object.fromEntries(backupTables.map(table => [
-    table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+    table, table === 'season_archives'
+      ? (db.prepare('SELECT data FROM season_archives ORDER BY rowid').all() as Array<{data:string}>).map(row=>JSON.parse(row.data))
+      : db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
   ]))
 }
 
@@ -152,7 +164,7 @@ app.post('/api/backup/import', (req,res) => {
     if (request.data.expectedRevision && getBackupRevision() !== request.data.expectedRevision) {
       throw new Error('BACKUP_REVISION_CONFLICT')
     }
-    db.exec('DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
+    db.exec('DELETE FROM season_archives; DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
     const insertMany = (sql:string, rows:Array<Record<string,unknown>>) => {
       const statement = db.prepare(sql)
       for (const row of rows) statement.run(row)
@@ -169,6 +181,8 @@ app.post('/api/backup/import', (req,res) => {
       VALUES (@id,@player_id,@match_id,@elo_before,@elo_after,@delta,COALESCE(@created_at,datetime('now')))`, data.elo_history)
     insertMany(`INSERT INTO live_events (id,match_id,kind,side,player_id,period,elapsed_seconds,created_at)
       VALUES (@id,@match_id,@kind,@side,@player_id,@period,@elapsed_seconds,@created_at)`, data.live_events ?? [])
+    const insertSeason = db.prepare('INSERT INTO season_archives (id,data) VALUES (?,?)')
+    for (const season of data.season_archives ?? []) insertSeason.run(season.id,JSON.stringify(season))
   })
   try {
     restore()
@@ -180,7 +194,8 @@ app.post('/api/backup/import', (req,res) => {
     return res.status(400).json({ error:'La copia contiene relaciones o identificadores incompatibles; no se modificaron los datos' })
   }
   res.json({ ok:true, counts:Object.fromEntries(backupTables.map(table=>[
-    table,table==='live_events'?(data.live_events?.length??0):data[table].length,
+    table,table==='live_events'?(data.live_events?.length??0)
+      :table==='season_archives'?(data.season_archives?.length??0):data[table].length,
   ])) })
 })
 
@@ -279,14 +294,29 @@ app.delete('/api/teams/:id', (req, res) => {
   res.status(204).send()
 })
 
-app.get('/api/matches', (_req, res) => res.json(db.prepare(`
-  SELECT m.*, CASE WHEN h.name LIKE 'AUTO_AMERICANO_%' THEN substr(h.name,instr(h.name,' · ')+3) ELSE h.name END AS home_name,
-  CASE WHEN a.name LIKE 'AUTO_AMERICANO_%' THEN substr(a.name,instr(a.name,' · ')+3) ELSE a.name END AS away_name,
-  e.name AS event_name, e.sport AS sport
-  FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
-  LEFT JOIN teams a ON a.id=m.away_team_id LEFT JOIN events e ON e.id=m.event_id
-  ORDER BY m.id DESC
-`).all()))
+app.get('/api/matches', (_req, res) => {
+  const rows = db.prepare(`
+    SELECT m.*, CASE WHEN h.name LIKE 'AUTO_AMERICANO_%' THEN substr(h.name,instr(h.name,' · ')+3) ELSE h.name END AS home_name,
+    CASE WHEN a.name LIKE 'AUTO_AMERICANO_%' THEN substr(a.name,instr(a.name,' · ')+3) ELSE a.name END AS away_name,
+    e.name AS event_name, e.sport AS sport
+    FROM matches m LEFT JOIN teams h ON h.id=m.home_team_id
+    LEFT JOIN teams a ON a.id=m.away_team_id LEFT JOIN events e ON e.id=m.event_id
+    ORDER BY m.id DESC
+  `).all() as Array<{ home_team_id:number|null; away_team_id:number|null }>
+  const memberships = db.prepare('SELECT team_id,player_id FROM team_members')
+    .all() as Array<{ team_id:number; player_id:number }>
+  const playersByTeam = new Map<number,number[]>()
+  for (const membership of memberships) {
+    const players = playersByTeam.get(membership.team_id) ?? []
+    players.push(membership.player_id)
+    playersByTeam.set(membership.team_id,players)
+  }
+  res.json(rows.map(match => ({
+    ...match,
+    home_player_ids:playersByTeam.get(match.home_team_id ?? -1) ?? [],
+    away_player_ids:playersByTeam.get(match.away_team_id ?? -1) ?? [],
+  })))
+})
 app.post('/api/matches', validate(matchSchema), (req, res) => {
   if (req.body.status === 'FINALIZADO') {
     return res.status(400).json({ error:'Registra los marcadores finalizados mediante /api/matches/:id/result' })

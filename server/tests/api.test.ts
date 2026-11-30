@@ -4,7 +4,7 @@ import { app } from '../src/index.js'
 import { db } from '../src/db.js'
 
 function clearDatabase() {
-  db.exec('DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
+  db.exec('DELETE FROM season_archives; DELETE FROM live_events; DELETE FROM elo_history; DELETE FROM match_stats; DELETE FROM matches; DELETE FROM event_participants; DELETE FROM team_members; DELETE FROM teams; DELETE FROM events; DELETE FROM players')
 }
 
 describe('REST integration', () => {
@@ -25,6 +25,10 @@ describe('REST integration', () => {
       VALUES (1,1,1,50,58,8);
       INSERT INTO live_events (id,match_id,kind,side,player_id,period,elapsed_seconds,created_at)
       VALUES ('00000000-0000-4000-8000-000000000001',1,'GOAL','home',1,'1.ª parte',123,'2026-01-01T10:00:00.000Z');
+      INSERT INTO season_archives (id,data) VALUES (
+        '00000000-0000-4000-8000-000000000002',
+        '{"id":"00000000-0000-4000-8000-000000000002","source_event_id":1,"name":"League 2026","sport":"PADEL","format":"LIGA","started_at":"2026-01-01T00:00:00.000Z","ended_at":"2026-06-01T00:00:00.000Z","podium":[{"rank":1,"team_id":1,"name":"Pair A","points":3,"goal_difference":1}],"next_event_id":null}'
+      );
     `)
     const backupResponse = await request(app).get('/api/backup').expect(200)
     for (const table of ['players','events','teams','team_members','event_participants','matches','match_stats','elo_history']) {
@@ -39,6 +43,8 @@ describe('REST integration', () => {
     expect(db.prepare('SELECT name FROM players WHERE id=3').get()).toBeUndefined()
     expect(db.prepare('SELECT COUNT(*) AS count FROM elo_history').get()).toEqual({count:1})
     expect(db.prepare('SELECT COUNT(*) AS count FROM live_events').get()).toEqual({count:1})
+    expect(backupResponse.body.data.season_archives[0].name).toBe('League 2026')
+    expect(db.prepare('SELECT COUNT(*) AS count FROM season_archives').get()).toEqual({count:1})
   })
 
   it('rejects malformed or unconfirmed restore requests without deleting current data', async () => {
@@ -148,6 +154,18 @@ describe('REST integration', () => {
       round_name:'Jornada 1',home_team_id:1,away_team_id:2,status:'PROGRAMADO',
     }).expect(409)
     expect(db.prepare('SELECT elo FROM players WHERE id=1').get()).toEqual({ elo:58 })
+  })
+
+  it('includes team player ids in match history for player filters', async () => {
+    db.exec(`
+      INSERT INTO players (id,name,preferred_sport,elo) VALUES (1,'Local','FUTBOL7',50),(2,'Visitante','FUTBOL7',50);
+      INSERT INTO teams (id,name,sport) VALUES (1,'Local','FUTBOL7'),(2,'Visitante','FUTBOL7');
+      INSERT INTO team_members (team_id,player_id) VALUES (1,1),(2,2);
+      INSERT INTO matches (id,round_name,home_team_id,away_team_id,status)
+      VALUES (1,'Amistoso',1,2,'PROGRAMADO');
+    `)
+    const response = await request(app).get('/api/matches').expect(200)
+    expect(response.body[0]).toMatchObject({ home_player_ids:[1], away_player_ids:[2] })
   })
 
   it('rejects MVP and player statistics for non-participants without changing the match', async () => {

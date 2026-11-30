@@ -86,6 +86,18 @@ export type LiveSessionRecord = {
   penalties: boolean
   point_rule: 'golden' | 'advantage'
 }
+export type SeasonPodiumEntry = { rank:number; team_id:number; name:string; points:number; goal_difference:number }
+export type SeasonArchiveRecord = {
+  id:string
+  source_event_id:number
+  name:string
+  sport:Sport
+  format:EventRecord['format']
+  started_at:string
+  ended_at:string
+  podium:SeasonPodiumEntry[]
+  next_event_id:number|null
+}
 export type BackupData = {
   players: PlayerRecord[]
   events: EventRecord[]
@@ -96,6 +108,7 @@ export type BackupData = {
   match_stats: MatchStatRecord[]
   elo_history: EloHistoryRecord[]
   live_events: LiveEventRecord[]
+  season_archives: SeasonArchiveRecord[]
 }
 export type LocalBackup = { version: 1; exportedAt: string; revision?: string; data: BackupData }
 export type SyncQueueItem = {
@@ -118,6 +131,7 @@ class MatchdayLocalDatabase extends Dexie {
   eloHistory!: Table<EloHistoryRecord, number>
   liveEvents!: Table<LiveEventRecord, string>
   liveSessions!: Table<LiveSessionRecord, number>
+  seasonArchives!: Table<SeasonArchiveRecord, string>
   meta!: Table<MetaRecord, string>
   syncQueue!: Table<SyncQueueItem, number>
 
@@ -149,6 +163,21 @@ class MatchdayLocalDatabase extends Dexie {
       meta: '&key',
       syncQueue: '++id,created_at,path',
     })
+    this.version(3).stores({
+      players: 'id,name,preferred_sport',
+      events: 'id,name,sport,format',
+      teams: 'id,event_id,sport,name',
+      teamMembers: '&id,team_id,player_id,&[team_id+player_id]',
+      eventParticipants: '&id,event_id,team_id,player_id',
+      matches: 'id,event_id,status,home_team_id,away_team_id',
+      matchStats: 'id,match_id,player_id,&[match_id+player_id]',
+      eloHistory: 'id,player_id,match_id,&[player_id+match_id]',
+      liveEvents: '&id,match_id,created_at',
+      liveSessions: '&match_id',
+      seasonArchives: '&id,source_event_id,ended_at',
+      meta: '&key',
+      syncQueue: '++id,created_at,path',
+    })
   }
 }
 
@@ -156,20 +185,85 @@ export const localDb = new MatchdayLocalDatabase()
 const tableNames = [
   'players', 'events', 'teams', 'team_members', 'event_participants',
   'matches', 'match_stats', 'elo_history',
-  'live_events',
+  'live_events', 'season_archives',
 ] as const
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isPositiveId = (value: unknown): boolean => Number.isSafeInteger(value) && Number(value) > 0
+const isNullableId = (value: unknown): boolean => value === null || isPositiveId(value)
+const isNonNegativeInteger = (value: unknown): boolean =>
+  Number.isSafeInteger(value) && Number(value) >= 0
+
 export function isLocalBackup(value: unknown): value is LocalBackup {
-  if (!value || typeof value !== 'object') return false
+  if (!isRecord(value)) return false
   const backup = value as Partial<LocalBackup>
-  const requiredTables=tableNames.filter(name=>name!=='live_events')
-  return backup.version === 1 && !!backup.data &&
-    requiredTables.every(name => Array.isArray(backup.data?.[name])) &&
-    (backup.data.live_events===undefined||Array.isArray(backup.data.live_events))
+  if (typeof backup.exportedAt !== 'string' || Number.isNaN(Date.parse(backup.exportedAt))) return false
+  if (!isRecord(backup.data)) return false
+  const requiredTables=tableNames.filter(name=>name!=='live_events'&&name!=='season_archives')
+  const data = backup.data as Partial<BackupData>
+  if (backup.version !== 1 ||
+    !requiredTables.every(name => Array.isArray(data[name]) && data[name].every(isRecord)) ||
+    (data.live_events !== undefined && (!Array.isArray(data.live_events) || !data.live_events.every(isRecord))) ||
+    (data.season_archives !== undefined && (!Array.isArray(data.season_archives) || !data.season_archives.every(isRecord)))) {
+    return false
+  }
+  const records = data as BackupData
+  const sports = (sport: unknown) => sport === 'PADEL' || sport === 'FUTBOL7'
+  return records.players.every(row =>
+    isPositiveId(row.id) && typeof row.name === 'string' && row.name.trim().length >= 2 &&
+    (row.nickname === null || typeof row.nickname === 'string') && sports(row.preferred_sport) &&
+    isNonNegativeInteger(row.elo) && row.elo >= 1 && row.elo <= 100 &&
+    (row.position === null || typeof row.position === 'string') && typeof row.created_at === 'string',
+  ) && records.events.every(row =>
+    isPositiveId(row.id) && typeof row.name === 'string' && row.name.trim().length >= 2 &&
+    sports(row.sport) && ['LIGA','ELIMINATORIA','AMERICANO_PADEL'].includes(row.format) &&
+    ['ACTIVO','FINALIZADO','BORRADOR'].includes(row.status) && typeof row.created_at === 'string',
+  ) && records.teams.every(row =>
+    isPositiveId(row.id) && isNullableId(row.event_id) && typeof row.name === 'string' &&
+    row.name.trim().length >= 2 && sports(row.sport) && typeof row.created_at === 'string',
+  ) && records.team_members.every(row => isPositiveId(row.team_id) && isPositiveId(row.player_id)) &&
+    records.event_participants.every(row =>
+      isPositiveId(row.event_id) && isNullableId(row.team_id) && isNullableId(row.player_id) &&
+      ((row.team_id === null) !== (row.player_id === null)),
+    ) && records.matches.every(row =>
+      isPositiveId(row.id) && isNullableId(row.event_id) && typeof row.round_name === 'string' &&
+      isNullableId(row.home_team_id) && isNullableId(row.away_team_id) &&
+      isNonNegativeInteger(row.home_score) && isNonNegativeInteger(row.away_score) &&
+      (row.sport_score === null || typeof row.sport_score === 'string') &&
+      ['PROGRAMADO','EN_CURSO','FINALIZADO','CANCELADO'].includes(row.status) &&
+      isNullableId(row.mvp_player_id) && (row.played_at === null || typeof row.played_at === 'string') &&
+      typeof row.created_at === 'string',
+    ) && records.match_stats.every(row =>
+      isPositiveId(row.id) && isPositiveId(row.match_id) && isPositiveId(row.player_id) &&
+      isNonNegativeInteger(row.goals) && isNonNegativeInteger(row.assists) &&
+      isNonNegativeInteger(row.yellow_cards) && row.yellow_cards <= 2 &&
+      isNonNegativeInteger(row.red_cards) && row.red_cards <= 1 &&
+      isNonNegativeInteger(row.points_won),
+    ) && records.elo_history.every(row =>
+      isPositiveId(row.id) && isPositiveId(row.player_id) && isPositiveId(row.match_id) &&
+      isNonNegativeInteger(row.elo_before) && row.elo_before >= 1 && row.elo_before <= 100 &&
+      isNonNegativeInteger(row.elo_after) && row.elo_after >= 1 && row.elo_after <= 100 &&
+      Number.isSafeInteger(row.delta) && typeof row.created_at === 'string',
+    ) && (records.live_events ?? []).every(row =>
+      typeof row.id === 'string' && isPositiveId(row.match_id) &&
+      ['GOAL','ASSIST','YELLOW_CARD','RED_CARD','GAME','SET'].includes(row.kind) &&
+      (row.side === 'home' || row.side === 'away') && isNullableId(row.player_id) &&
+      typeof row.period === 'string' && isNonNegativeInteger(row.elapsed_seconds) &&
+      typeof row.created_at === 'string',
+    ) && (records.season_archives ?? []).every(row =>
+      typeof row.id === 'string' && isPositiveId(row.source_event_id) &&
+      typeof row.name === 'string' && sports(row.sport) &&
+      ['LIGA','ELIMINATORIA','AMERICANO_PADEL'].includes(row.format) &&
+      typeof row.started_at === 'string' && typeof row.ended_at === 'string' &&
+      Array.isArray(row.podium) && row.podium.every(isRecord) &&
+      (row.next_event_id === null || isPositiveId(row.next_event_id)),
+    )
 }
 
 export async function getLocalBackup(): Promise<LocalBackup> {
-  const [players, events, teams, teamMembers, eventParticipants, matches, matchStats, eloHistory, liveEvents] =
+  const [players, events, teams, teamMembers, eventParticipants, matches, matchStats, eloHistory, liveEvents, seasonArchives] =
     await Promise.all([
       localDb.players.toArray(),
       localDb.events.toArray(),
@@ -180,6 +274,7 @@ export async function getLocalBackup(): Promise<LocalBackup> {
       localDb.matchStats.toArray(),
       localDb.eloHistory.toArray(),
       localDb.liveEvents.toArray(),
+      localDb.seasonArchives.toArray(),
     ])
   return {
     version: 1,
@@ -194,6 +289,7 @@ export async function getLocalBackup(): Promise<LocalBackup> {
       match_stats: matchStats,
       elo_history: eloHistory,
       live_events: liveEvents,
+      season_archives: seasonArchives,
     },
   }
 }
@@ -211,6 +307,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
       localDb.matchStats,
       localDb.eloHistory,
       localDb.liveEvents,
+      localDb.seasonArchives,
     ],
     async () => {
       await Promise.all([
@@ -223,6 +320,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
         localDb.matchStats.clear(),
         localDb.eloHistory.clear(),
         localDb.liveEvents.clear(),
+        localDb.seasonArchives.clear(),
       ])
       await Promise.all([
         localDb.players.bulkPut(data.players),
@@ -240,6 +338,7 @@ export async function replaceLocalData(data: BackupData): Promise<void> {
         localDb.matchStats.bulkPut(data.match_stats),
         localDb.eloHistory.bulkPut(data.elo_history),
         localDb.liveEvents.bulkPut(data.live_events ?? []),
+        localDb.seasonArchives.bulkPut(data.season_archives ?? []),
       ])
     },
   )
@@ -261,12 +360,96 @@ export async function clearSyncQueue(): Promise<void> {
   await localDb.syncQueue.clear()
 }
 
-export async function initializeLocalDatabase(apiBase: string): Promise<'server' | 'seed' | 'existing'> {
+async function removeLegacyDemoSnapshot(): Promise<boolean> {
+  if ((await localDb.meta.get('legacyDemoCleaned'))?.value === 'v2') return false
+
+  const [players, events, teams, teamMembers, eventParticipants, matches, matchStats, eloHistory, liveEvents, liveSessions, seasonArchives, syncQueue] =
+    await Promise.all([
+      localDb.players.toArray(), localDb.events.toArray(), localDb.teams.toArray(),
+      localDb.teamMembers.toArray(), localDb.eventParticipants.toArray(), localDb.matches.toArray(),
+      localDb.matchStats.toArray(), localDb.eloHistory.toArray(), localDb.liveEvents.toArray(),
+      localDb.liveSessions.toArray(), localDb.seasonArchives.toArray(), localDb.syncQueue.toArray(),
+    ])
+  const playerSignature = [
+    [1,'Álex Martín','Alex','PADEL',88,'Revés'],[2,'Nerea López','Neri','PADEL',82,'Drive'],
+    [3,'Carlos Ruiz','Carlitos','PADEL',79,'Revés'],[4,'Marta Vidal','MV','PADEL',85,'Drive'],
+    [5,'Hugo Sánchez','El Muralla','FUTBOL7',91,'Portero'],[6,'Lucía Torres','Lu','FUTBOL7',84,'Delantero'],
+    [7,'Javier Gil','Javi','FUTBOL7',76,'Medio'],[8,'Sofía Ramos','Sofi','FUTBOL7',81,'Defensa'],
+    [9,'Diego Navarro','El Cohete','FUTBOL7',89,'Delantero'],[10,'Paula Castro','Pau','PADEL',73,'Revés'],
+    [11,'Marcos León','Mark','PADEL',77,'Drive'],[12,'Irene Molina','Irene','FUTBOL7',80,'Medio'],
+    [13,'Rubén Vega','Rube','FUTBOL7',86,'Defensa'],[14,'Clara Ortiz','Clau','PADEL',83,'Drive'],
+    [15,'Pablo Serrano','Pablo','FUTBOL7',75,'Portero'],[16,'Andrea Peña','Andy','PADEL',78,'Revés'],
+  ]
+  const actualPlayers = players.map(({ id,name,nickname,preferred_sport,elo,position }) =>
+    [id,name,nickname,preferred_sport,elo,position])
+  const actualTeams = teams.map(({ id,event_id,name,sport }) => [id,event_id,name,sport])
+  const actualMembers = teamMembers
+    .map(({ team_id,player_id }) => [team_id,player_id])
+    .sort((a,b) => Number(a[0])-Number(b[0]) || Number(a[1])-Number(b[1]))
+  const expectedMembers = Array.from({length:8},(_,index) => [Math.floor(index/2)+1,index+1])
+  const actualMatches = matches.map(({ id,event_id,round_name,home_team_id,away_team_id,home_score,away_score,sport_score,status }) =>
+    [id,event_id,round_name,home_team_id,away_team_id,home_score,away_score,sport_score,status])
+  const expectedMatches = [
+    [1,1,'Jornada 1',1,2,6,4,'6-3, 6-4','FINALIZADO'],
+    [2,1,'Jornada 2',3,4,3,6,'4-6, 5-7','FINALIZADO'],
+    [3,1,'Jornada 3',1,3,0,0,null,'PROGRAMADO'],
+  ]
+  const actualStats = matchStats.map(({ id,match_id,player_id,goals,assists,yellow_cards,red_cards,points_won }) =>
+    [id,match_id,player_id,goals,assists,yellow_cards,red_cards,points_won])
+  const expectedStats = [[1,1,1,0,0,0,0,14],[2,1,2,0,0,0,0,12],[3,2,7,0,0,0,0,10]]
+  const exactLegacySnapshot =
+    players.length===16 && events.length===1 && teams.length===4 &&
+    teamMembers.length===8 && eventParticipants.length===4 && matches.length===3 &&
+    matchStats.length===3 && !eloHistory.length && !seasonArchives.length && !syncQueue.length &&
+    JSON.stringify(actualPlayers)===JSON.stringify(playerSignature) &&
+    JSON.stringify(events.map(({ id,name,sport,format,status }) => [id,name,sport,format,status]))===
+      JSON.stringify([[1,'Liga de Viernes','PADEL','LIGA','ACTIVO']]) &&
+    JSON.stringify(actualTeams)===JSON.stringify([
+      [1,1,'Los Hurricanes','PADEL'],[2,1,'Smash Brothers','PADEL'],
+      [3,1,'Redes Negras','PADEL'],[4,1,'Punto de Oro','PADEL'],
+    ]) &&
+    JSON.stringify(actualMembers)===JSON.stringify(expectedMembers) &&
+    JSON.stringify(eventParticipants.map(({ event_id,team_id,player_id }) => [event_id,team_id,player_id]))===
+      JSON.stringify([[1,1,null],[1,2,null],[1,3,null],[1,4,null]]) &&
+    JSON.stringify(actualMatches)===JSON.stringify(expectedMatches) &&
+    JSON.stringify(actualStats)===JSON.stringify(expectedStats) &&
+    matches.every(match=>match.mvp_player_id===null||players.some(player=>player.id===match.mvp_player_id)) &&
+    liveEvents.every(event=>matches.some(match=>match.id===event.match_id)) &&
+    liveSessions.every(session=>matches.some(match=>match.id===session.match_id))
+
+  if (exactLegacySnapshot) {
+    await localDb.transaction('rw', [
+      localDb.players,localDb.events,localDb.teams,localDb.teamMembers,
+      localDb.eventParticipants,localDb.matches,localDb.matchStats,localDb.eloHistory,
+      localDb.liveEvents,localDb.liveSessions,localDb.seasonArchives,localDb.syncQueue,localDb.meta,
+    ], async () => {
+      await Promise.all([
+        localDb.players.clear(),localDb.events.clear(),localDb.teams.clear(),localDb.teamMembers.clear(),
+        localDb.eventParticipants.clear(),localDb.matches.clear(),localDb.matchStats.clear(),
+        localDb.eloHistory.clear(),localDb.liveEvents.clear(),localDb.liveSessions.clear(),
+        localDb.seasonArchives.clear(),localDb.syncQueue.clear(),localDb.meta.delete('syncBase'),
+        localDb.meta.put({key:'legacyDemoCleaned',value:'v2'}),
+      ])
+    })
+    return true
+  }
+
+  await localDb.meta.put({key:'legacyDemoCleaned',value:'v2'})
+  return false
+}
+
+export async function initializeLocalDatabase(apiBase: string): Promise<'server' | 'empty' | 'existing'> {
+  if (await removeLegacyDemoSnapshot()) return 'empty'
   const initialized = await localDb.meta.get('initialized')
   if (initialized?.value === true) return 'existing'
 
-  const currentPlayers = await localDb.players.count()
-  if (currentPlayers > 0) {
+  const localRecords = await Promise.all([
+    localDb.players.count(), localDb.events.count(), localDb.teams.count(),
+    localDb.teamMembers.count(), localDb.eventParticipants.count(), localDb.matches.count(),
+    localDb.matchStats.count(), localDb.eloHistory.count(), localDb.liveEvents.count(),
+    localDb.liveSessions.count(), localDb.seasonArchives.count(), localDb.syncQueue.count(),
+  ])
+  if (localRecords.some(count => count > 0)) {
     await localDb.meta.put({ key: 'initialized', value: true })
     return 'existing'
   }
@@ -280,7 +463,7 @@ export async function initializeLocalDatabase(apiBase: string): Promise<'server'
       if (response.ok) {
         const backup: unknown = await response.json()
         if (isLocalBackup(backup)) {
-          const normalized={...backup,data:{...backup.data,live_events:backup.data.live_events??[]}}
+          const normalized={...backup,data:{...backup.data,live_events:backup.data.live_events??[],season_archives:backup.data.season_archives??[]}}
           await replaceLocalData(normalized.data)
           await setSyncBase(normalized)
           await localDb.meta.put({ key: 'nextId', value: Math.floor(Date.now() * 1000) })
@@ -289,66 +472,17 @@ export async function initializeLocalDatabase(apiBase: string): Promise<'server'
         }
       }
     } catch {
-      // The local seed is the first-run fallback when the server is unavailable.
+      // Local storage remains usable when the backend is unavailable.
     }
   }
 
-  await replaceLocalData(createOfflineSeed())
+  await replaceLocalData({
+    players:[], events:[], teams:[], team_members:[], event_participants:[],
+    matches:[], match_stats:[], elo_history:[], live_events:[], season_archives:[],
+  })
   await setSyncBase(null)
   await localDb.meta.put({ key: 'nextId', value: Math.floor(Date.now() * 1000) })
   await localDb.meta.put({ key: 'initialized', value: true })
-  return 'seed'
-}
-
-function createOfflineSeed(): BackupData {
-  const timestamp = new Date().toISOString()
-  const playerRows: Array<Omit<PlayerRecord, 'created_at'>> = [
-    { id:1, name:'Álex Martín', nickname:'Alex', preferred_sport:'PADEL', elo:88, position:'Revés' },
-    { id:2, name:'Nerea López', nickname:'Neri', preferred_sport:'PADEL', elo:82, position:'Drive' },
-    { id:3, name:'Carlos Ruiz', nickname:'Carlitos', preferred_sport:'PADEL', elo:79, position:'Revés' },
-    { id:4, name:'Marta Vidal', nickname:'MV', preferred_sport:'PADEL', elo:85, position:'Drive' },
-    { id:5, name:'Hugo Sánchez', nickname:'El Muralla', preferred_sport:'FUTBOL7', elo:91, position:'Portero' },
-    { id:6, name:'Lucía Torres', nickname:'Lu', preferred_sport:'FUTBOL7', elo:84, position:'Delantero' },
-    { id:7, name:'Javier Gil', nickname:'Javi', preferred_sport:'FUTBOL7', elo:76, position:'Medio' },
-    { id:8, name:'Sofía Ramos', nickname:'Sofi', preferred_sport:'FUTBOL7', elo:81, position:'Defensa' },
-    { id:9, name:'Diego Navarro', nickname:'El Cohete', preferred_sport:'FUTBOL7', elo:89, position:'Delantero' },
-    { id:10, name:'Paula Castro', nickname:'Pau', preferred_sport:'PADEL', elo:73, position:'Revés' },
-    { id:11, name:'Marcos León', nickname:'Mark', preferred_sport:'PADEL', elo:77, position:'Drive' },
-    { id:12, name:'Irene Molina', nickname:'Irene', preferred_sport:'FUTBOL7', elo:80, position:'Medio' },
-    { id:13, name:'Rubén Vega', nickname:'Rube', preferred_sport:'FUTBOL7', elo:86, position:'Defensa' },
-    { id:14, name:'Clara Ortiz', nickname:'Clau', preferred_sport:'PADEL', elo:83, position:'Drive' },
-    { id:15, name:'Pablo Serrano', nickname:'Pablo', preferred_sport:'FUTBOL7', elo:75, position:'Portero' },
-    { id:16, name:'Andrea Peña', nickname:'Andy', preferred_sport:'PADEL', elo:78, position:'Revés' },
-  ]
-  const teamNames = ['Los Hurricanes', 'Smash Brothers', 'Redes Negras', 'Punto de Oro']
-  const matchInfo = [
-    { id:1, home:1, away:2, home_score:6, away_score:4, sport_score:'6-3, 6-4', status:'FINALIZADO' as const, mvp:1 },
-    { id:2, home:3, away:4, home_score:3, away_score:6, sport_score:'4-6, 5-7', status:'FINALIZADO' as const, mvp:7 },
-    { id:3, home:1, away:3, home_score:0, away_score:0, sport_score:null, status:'PROGRAMADO' as const, mvp:null },
-  ]
-  return {
-    players: playerRows.map(player => ({ ...player, created_at: timestamp })),
-    events: [{ id:1, name:'Liga de Viernes', sport:'PADEL', format:'LIGA', status:'ACTIVO', created_at:timestamp }],
-    teams: teamNames.map((name,index) => ({ id:index+1, event_id:1, name, sport:'PADEL', created_at:timestamp })),
-    team_members: Array.from({ length:8 }, (_,index) => ({
-      team_id: Math.floor(index / 2) + 1,
-      player_id: index + 1,
-    })),
-    event_participants: teamNames.map((_,index) => ({ event_id:1, team_id:index+1, player_id:null })),
-    matches: matchInfo.map(match => ({
-      id:match.id, event_id:1, round_name:`Jornada ${match.id}`,
-      home_team_id:match.home, away_team_id:match.away,
-      home_score:match.home_score, away_score:match.away_score,
-      sport_score:match.sport_score, status:match.status,
-      mvp_player_id:match.mvp, played_at:null, created_at:timestamp,
-    })),
-    match_stats: [
-      { id:1, match_id:1, player_id:1, goals:0, assists:0, yellow_cards:0, red_cards:0, points_won:14 },
-      { id:2, match_id:1, player_id:2, goals:0, assists:0, yellow_cards:0, red_cards:0, points_won:12 },
-      { id:3, match_id:2, player_id:7, goals:0, assists:0, yellow_cards:0, red_cards:0, points_won:10 },
-    ],
-    elo_history: [],
-    live_events: [],
-  }
+  return 'empty'
 }
 

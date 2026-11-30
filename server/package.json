@@ -5,7 +5,6 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/index.js",
-    "seed": "tsx src/seed.ts"
+    "start": "node dist/index.js"
   }
 }

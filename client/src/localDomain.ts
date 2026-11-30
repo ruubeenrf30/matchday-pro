@@ -10,6 +10,118 @@ export type Fixture = { home: number; away: number; round: number }
 export type AmericanMatch = { home: [number, number]; away: [number, number]; court: number }
 export type AmericanRound = { round: number; matches: AmericanMatch[] }
 export type Standing = { team_id:number; name:string; pj:number; pg:number; pe:number; pp:number; gf:number; gc:number; dif:number; puntos:number }
+export type PlayerBadge = { id:string; name:string; description:string }
+
+export function calculatePlayerBadges(
+  playerId:number,
+  players:PlayerRecord[],
+  matches:MatchRecord[],
+  members:TeamMemberRecord[],
+  stats:Array<{match_id:number;player_id:number;goals:number}>,
+):PlayerBadge[] {
+  const memberTeams = new Map<number,number[]>()
+  for (const member of members) {
+    const teamPlayers=memberTeams.get(member.team_id)??[]
+    teamPlayers.push(member.player_id)
+    memberTeams.set(member.team_id,teamPlayers)
+  }
+  const contexts=matches.filter(match=>match.status==='FINALIZADO').flatMap(match=>{
+    const home=match.home_team_id===null?[]:memberTeams.get(match.home_team_id)??[]
+    const away=match.away_team_id===null?[]:memberTeams.get(match.away_team_id)??[]
+    const isHome=home.includes(playerId)
+    if(!isHome&&!away.includes(playerId))return []
+    const ownScore=isHome?match.home_score:match.away_score
+    const rivalScore=isHome?match.away_score:match.home_score
+    return [{match,outcome:ownScore>rivalScore?'W':ownScore<rivalScore?'L':'D'}]
+  }).sort((a,b)=>(a.match.played_at??a.match.created_at).localeCompare(b.match.played_at??b.match.created_at)||a.match.id-b.match.id)
+
+  const badges:PlayerBadge[]=[]
+  let winStreak=0
+  for(let i=contexts.length-1;i>=0&&contexts[i].outcome==='W';i--)winStreak++
+  if(winStreak>=3)badges.push({id:'hot-streak',name:'Racha de 3+',description:`${winStreak} victorias seguidas`})
+  const lastFive=contexts.slice(-5)
+  if(lastFive.length===5&&lastFive.every(row=>row.outcome!=='L'))badges.push({id:'undefeated',name:'Invicto',description:'5 partidos sin perder'})
+
+  const playedMatchIds=new Set(matches.filter(match=>match.status==='FINALIZADO').map(match=>match.id))
+  const scoredGoals=new Map<number,number>()
+  for(const stat of stats)if(playedMatchIds.has(stat.match_id))scoredGoals.set(stat.player_id,(scoredGoals.get(stat.player_id)??0)+stat.goals)
+  const goals=scoredGoals.get(playerId)??0
+  const footballPlayers=new Set(players.filter(row=>row.preferred_sport==='FUTBOL7').map(row=>row.id))
+  const topGoals=Math.max(0,...[...scoredGoals].filter(([id])=>footballPlayers.has(id)).map(([,value])=>value))
+  if(goals>=3&&goals===topGoals&&players.find(row=>row.id===playerId)?.preferred_sport==='FUTBOL7') {
+    badges.push({id:'top-scorer',name:'Pichichi',description:`Máximo goleador · ${goals} goles`})
+  }
+  const mvpCount=contexts.filter(row=>row.match.mvp_player_id===playerId).length
+  if(mvpCount>=3)badges.push({id:'recurring-mvp',name:'MVP recurrente',description:`${mvpCount} veces jugador del partido`})
+  const tieBreakWins=players.find(row=>row.id===playerId)?.preferred_sport==='PADEL'
+    ?contexts.filter(({match,outcome})=>outcome==='W'&&match.sport_score?.match(/\b(?:7-6|6-7)\b/)).length
+    :0
+  if(tieBreakWins>=2)badges.push({id:'tie-break-king',name:'Rey del Tie-Break',description:`${tieBreakWins} victorias con tie-break`})
+  return badges
+}
+
+export type HeadToHeadRow = {match_id:number;round_name:string;played_at:string|null;outcome:'W'|'D'|'L';for:number;against:number;sport_score:string|null}
+export type HeadToHeadResult = {
+  together:{played:number;wins:number;draws:number;losses:number;for:number;against:number}
+  against:{played:number;wins:number;draws:number;losses:number;for:number;against:number}
+  recent:HeadToHeadRow[]
+}
+
+export function calculateHeadToHead(
+  leftPlayers:number[],
+  rightPlayers:number[],
+  matches:MatchRecord[],
+  members:TeamMemberRecord[],
+):HeadToHeadResult {
+  if(!leftPlayers.length||!rightPlayers.length)throw new Error('Selecciona jugadores para ambos lados')
+  if(new Set([...leftPlayers,...rightPlayers]).size!==leftPlayers.length+rightPlayers.length) {
+    throw new Error('Un jugador no puede aparecer en ambos lados')
+  }
+  const membersByTeam=new Map<number,Set<number>>()
+  for(const member of members) {
+    const team=membersByTeam.get(member.team_id)??new Set<number>()
+    team.add(member.player_id)
+    membersByTeam.set(member.team_id,team)
+  }
+  const includesAll=(teamId:number|null,ids:number[])=>teamId!==null&&ids.every(id=>membersByTeam.get(teamId)?.has(id))
+  const together={played:0,wins:0,draws:0,losses:0,for:0,against:0}
+  const against={played:0,wins:0,draws:0,losses:0,for:0,against:0}
+  const recent:HeadToHeadRow[]=[]
+  for(const match of matches.filter(row=>row.status==='FINALIZADO')
+    .sort((a,b)=>(a.played_at??a.created_at).localeCompare(b.played_at??b.created_at)||a.id-b.id)) {
+    const leftHome=includesAll(match.home_team_id,leftPlayers)
+    const leftAway=includesAll(match.away_team_id,leftPlayers)
+    const rightHome=includesAll(match.home_team_id,rightPlayers)
+    const rightAway=includesAll(match.away_team_id,rightPlayers)
+    const sameSide=(leftHome&&rightHome)||(leftAway&&rightAway)
+    const opposing=(leftHome&&rightAway)||(leftAway&&rightHome)
+    if(!sameSide&&!opposing)continue
+    const leftScore=leftHome?match.home_score:match.away_score
+    const rightScore=leftHome?match.away_score:match.home_score
+    const outcome=leftScore>rightScore?'W':leftScore<rightScore?'L':'D'
+    const target=sameSide?together:against
+    target.played++
+    if(outcome==='W')target.wins++
+    else if(outcome==='L')target.losses++
+    else target.draws++
+    const scoreDetails=match.sport_score?.includes('·')
+      ?match.sport_score.split('·').slice(1).join('·')
+      :match.sport_score
+    const hasSetDetails=!!scoreDetails&&(match.sport_score?.includes('·')||scoreDetails.includes(','))
+    const gameScores=hasSetDetails?scoreDetails?.match(/\d+-\d+/g)?.map(value=>value.split('-').map(Number)):undefined
+    const leftGames=gameScores?.reduce((sum,score)=>sum+score[leftHome?0:1],0)
+    const rightGames=gameScores?.reduce((sum,score)=>sum+score[leftHome?1:0],0)
+    const ownFor=gameScores?.length?leftGames!:leftScore
+    const ownAgainst=gameScores?.length?rightGames!:rightScore
+    target.for+=ownFor
+    target.against+=ownAgainst
+    recent.push({
+      match_id:match.id,round_name:match.round_name,played_at:match.played_at,
+      outcome,for:ownFor,against:ownAgainst,sport_score:match.sport_score,
+    })
+  }
+  return {together,against,recent:recent.slice(-5).reverse()}
+}
 
 export function generateRoundRobin(teamIds: number[]): Fixture[] {
   if (new Set(teamIds).size !== teamIds.length) throw new Error('Los equipos deben ser únicos')

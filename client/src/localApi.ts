@@ -13,11 +13,14 @@ import {
   type MatchRecord,
   type MatchStatRecord,
   type PlayerRecord,
+  type SeasonArchiveRecord,
   type Sport,
   type TeamRecord,
 } from './localDb'
 import {
   calculateEloDeltas,
+  calculateHeadToHead,
+  calculatePlayerBadges,
   calculatePlayerProfile,
   calculateStandings,
   generateAmericanRounds,
@@ -28,7 +31,7 @@ const now = () => new Date().toISOString()
 const localMutationTables = [
   localDb.players, localDb.events, localDb.teams, localDb.teamMembers,
   localDb.eventParticipants, localDb.matches, localDb.matchStats,
-  localDb.eloHistory, localDb.liveEvents, localDb.meta, localDb.syncQueue,
+  localDb.eloHistory, localDb.liveEvents, localDb.seasonArchives, localDb.meta, localDb.syncQueue,
 ]
 
 async function mutate<T>(method: string, path: string, body: unknown, action: () => Promise<T>): Promise<T> {
@@ -94,15 +97,25 @@ function displayTeamName(team: TeamRecord | undefined): string | null {
 
 async function matchesForDisplay(rows?: MatchRecord[]) {
   const matches = rows ?? await localDb.matches.toArray()
-  const [teams, events] = await Promise.all([localDb.teams.toArray(), localDb.events.toArray()])
+  const [teams, events, members] = await Promise.all([
+    localDb.teams.toArray(), localDb.events.toArray(), localDb.teamMembers.toArray(),
+  ])
   const teamsById = new Map(teams.map(team => [team.id, team]))
   const eventsById = new Map(events.map(event => [event.id, event]))
+  const playersByTeam = new Map<number, number[]>()
+  for (const member of members) {
+    const players = playersByTeam.get(member.team_id) ?? []
+    players.push(member.player_id)
+    playersByTeam.set(member.team_id, players)
+  }
   return matches
     .sort((a,b) => b.id-a.id)
     .map(match => ({
       ...match,
       home_name:displayTeamName(teamsById.get(match.home_team_id ?? -1)),
       away_name:displayTeamName(teamsById.get(match.away_team_id ?? -1)),
+      home_player_ids:playersByTeam.get(match.home_team_id ?? -1) ?? [],
+      away_player_ids:playersByTeam.get(match.away_team_id ?? -1) ?? [],
       event_name:match.event_id == null ? null : eventsById.get(match.event_id)?.name ?? null,
       sport:match.event_id == null ? teamsById.get(match.home_team_id ?? -1)?.sport ?? 'PADEL' : eventsById.get(match.event_id)?.sport ?? 'PADEL',
     }))
@@ -425,6 +438,14 @@ async function read(path: string): Promise<unknown> {
     }))
   }
   if (path === '/matches') return matchesForDisplay()
+  if (path.startsWith('/head-to-head')) {
+    const url=new URL(path,'http://matchday.local')
+    const left=(url.searchParams.get('left')??'').split(',').filter(Boolean).map(Number)
+    const right=(url.searchParams.get('right')??'').split(',').filter(Boolean).map(Number)
+    const [matches,members]=await Promise.all([localDb.matches.toArray(),localDb.teamMembers.toArray()])
+    return calculateHeadToHead(left,right,matches,members)
+  }
+  if (path === '/seasons') return (await localDb.seasonArchives.toArray()).sort((a,b)=>b.ended_at.localeCompare(a.ended_at))
   if (path === '/match-stats') {
     const [stats,players] = await Promise.all([localDb.matchStats.toArray(),localDb.players.toArray()])
     const playersById = new Map(players.map(player => [player.id,player]))
@@ -451,11 +472,14 @@ async function read(path: string): Promise<unknown> {
     const playerId = Number(profileMatch[1])
     const player = await localDb.players.get(playerId)
     if (!player) throw new Error('Jugador no encontrado')
-    const [players,members,matches,histories] = await Promise.all([
+    const [players,members,matches,histories,stats] = await Promise.all([
       localDb.players.toArray(), localDb.teamMembers.toArray(),
-      localDb.matches.toArray(), localDb.eloHistory.toArray(),
+      localDb.matches.toArray(), localDb.eloHistory.toArray(),localDb.matchStats.toArray(),
     ])
-    return calculatePlayerProfile(player,players,matches,members,histories)
+    return {
+      ...calculatePlayerProfile(player,players,matches,members,histories),
+      badges:calculatePlayerBadges(playerId,players,matches,members,stats),
+    }
   }
   throw new Error(`Lectura local no implementada: ${path}`)
 }
@@ -531,7 +555,29 @@ function parseBackup(input: unknown): BackupData {
     }
     liveEventIds.add(row.id)
   }
-  return { ...data, live_events:data.live_events??[] }
+  const seasonIds=new Set<string>()
+  for(const season of data.season_archives??[]) {
+    if(typeof season.id!=='string'||seasonIds.has(season.id)||
+      !Number.isSafeInteger(season.source_event_id)||season.source_event_id<=0||
+      typeof season.name!=='string'||typeof season.started_at!=='string'||typeof season.ended_at!=='string'||
+      !['PADEL','FUTBOL7'].includes(season.sport)||
+      !['LIGA','ELIMINATORIA','AMERICANO_PADEL'].includes(season.format)||
+      !Array.isArray(season.podium)||season.podium.length>3||
+      season.podium.some(row=>!Number.isSafeInteger(row.team_id)||row.team_id<=0||
+        typeof row.name!=='string'||!Number.isSafeInteger(row.points)||row.points<0||
+        !Number.isSafeInteger(row.goal_difference)||!Number.isSafeInteger(row.rank)||row.rank<1||row.rank>3)||
+      (season.next_event_id!==null&&(!Number.isSafeInteger(season.next_event_id)||season.next_event_id<=0))) {
+      throw new Error('La copia contiene temporadas archivadas inválidas')
+    }
+    seasonIds.add(season.id)
+  }
+  return { ...data, live_events:data.live_events??[], season_archives:data.season_archives??[] }
+}
+
+export function validateLocalBackup(input: unknown): LocalBackup {
+  const data = parseBackup(input)
+  const backup = input as LocalBackup
+  return { ...backup, data }
 }
 
 async function write(path: string, method: string, body: Record<string, unknown>): Promise<unknown> {
@@ -542,6 +588,77 @@ async function write(path: string, method: string, body: Record<string, unknown>
     return mutate(method,path,body,async () => {
       await replaceLocalData(data)
       return { ok:true, counts:Object.fromEntries(Object.entries(data).map(([key,rows]) => [key,rows.length])) }
+    })
+  }
+  if(path==='/quick-match'&&method==='POST') {
+    return mutate(method,path,body,async()=>{
+      const sport=requireSport(body.sport)
+      const homeIds=Array.isArray(body.home_player_ids)?body.home_player_ids.map(id=>requireInteger(id,'Jugador',1)):[]
+      const awayIds=Array.isArray(body.away_player_ids)?body.away_player_ids.map(id=>requireInteger(id,'Jugador',1)):[]
+      if(!homeIds.length||!awayIds.length||new Set([...homeIds,...awayIds]).size!==homeIds.length+awayIds.length) {
+        throw new Error('Cada jugador debe estar en un solo equipo')
+      }
+      const home=await insertTeam({name:'Equipo Local',sport,player_ids:homeIds})
+      const away=await insertTeam({name:'Equipo Visitante',sport,player_ids:awayIds})
+      const match=await insertMatch({round_name:requireText(body.round_name??'Pachanga','La ronda',1,80),home_team_id:home.id,away_team_id:away.id})
+      return (await matchesForDisplay([match]))[0]
+    })
+  }
+  if(path==='/seasons/archive'&&method==='POST') {
+    return mutate(method,path,body,async()=>{
+      const eventId=requireInteger(body.event_id,'Competición',1)
+      const event=await localDb.events.get(eventId)
+      if(!event||event.status!=='ACTIVO')throw new Error('Selecciona una competición activa')
+      const [teams,matches]=await Promise.all([listTeams(eventId),localDb.matches.where('event_id').equals(eventId).toArray()])
+      if(!matches.length||matches.some(match=>match.status!=='FINALIZADO'))throw new Error('Todos los partidos deben estar finalizados para cerrar la temporada')
+      if(await localDb.seasonArchives.filter(archive=>archive.source_event_id===eventId).count()) {
+        throw new Error('La temporada ya se archivó')
+      }
+      const standings=calculateStandings(teams,matches)
+      const archive:SeasonArchiveRecord={
+        id:crypto.randomUUID(),source_event_id:event.id,name:requireText(body.name??event.name,'Temporada',2,100),
+        sport:event.sport,format:event.format,started_at:event.created_at,ended_at:now(),
+        podium:standings.slice(0,3).map((row,index)=>({
+          rank:index+1,team_id:row.team_id,name:row.name,points:row.puntos,goal_difference:row.dif,
+        })),
+        next_event_id:null,
+      }
+      await localDb.seasonArchives.add(archive)
+      await localDb.events.update(eventId,{status:'FINALIZADO'})
+      return archive
+    })
+  }
+  if(path==='/seasons/start'&&method==='POST') {
+    return mutate(method,path,body,async()=>{
+      const archiveId=requireText(body.archive_id,'Temporada archivada',1,80)
+      const archive=await localDb.seasonArchives.get(archiveId)
+      if(!archive)throw new Error('No se encontró la temporada archivada')
+      if(archive.next_event_id!==null)throw new Error('Ya se inició una nueva temporada')
+      const source=await localDb.events.get(archive.source_event_id)
+      if(!source)throw new Error('No se encontró la competición archivada')
+      const name=requireText(body.name,'El nombre de la temporada',2,100)
+      if(body.elo_reset!=='keep'&&body.elo_reset!=='soft')throw new Error('Selecciona una opción de ELO válida')
+      const sourceTeams=await listTeams(source.id)
+      const seasonPlayerIds=new Set<number>()
+      for(const team of sourceTeams)for(const id of await memberIds(team.id))seasonPlayerIds.add(id)
+      if(body.elo_reset==='soft') {
+        for(const playerId of seasonPlayerIds) {
+          const player=await localDb.players.get(playerId)
+          if(!player)continue
+          const elo=Math.max(1,Math.round(100+(player.elo-100)*0.25))
+          await localDb.players.update(player.id,{elo})
+        }
+      }
+      const event:EventRecord={
+        id:await allocateId(),name,sport:source.sport,format:source.format,status:'ACTIVO',created_at:now(),
+      }
+      await localDb.events.add(event)
+      for(const team of sourceTeams) {
+        const ids=await memberIds(team.id)
+        await insertTeam({event_id:event.id,name:team.name,sport:team.sport,player_ids:ids})
+      }
+      await localDb.seasonArchives.update(archive.id,{next_event_id:event.id})
+      return event
     })
   }
   if (path === '/events' && method === 'POST') {
@@ -716,13 +833,13 @@ async function write(path: string, method: string, body: Record<string, unknown>
   throw new Error(`Escritura local no implementada: ${method} ${path}`)
 }
 
-export async function initializeAppData(apiBase: string): Promise<'server' | 'seed' | 'existing'> {
+export async function initializeAppData(apiBase: string): Promise<'server' | 'empty' | 'existing'> {
   return initializeLocalDatabase(apiBase)
 }
 
 export async function localApiRequest<T>(path: string, options?: RequestInit): Promise<T> {
   const method = options?.method?.toUpperCase() ?? 'GET'
-  const normalizedPath = path.split('?')[0]
+  const normalizedPath = path.startsWith('/head-to-head?')?path:path.split('?')[0]
   let body: Record<string, unknown> = {}
   if (options?.body && typeof options.body === 'string') {
     try { body = JSON.parse(options.body) as Record<string, unknown> }
@@ -750,6 +867,7 @@ const mergeKeys: Record<keyof BackupData, (row: Record<string, unknown>) => stri
   match_stats:row => `${row.match_id}:${row.player_id}`,
   elo_history:row => `${row.player_id}:${row.match_id}`,
   live_events:row => String(row.id),
+  season_archives:row => String(row.id),
 }
 
 function semanticRow(table: keyof BackupData, row: Record<string, unknown> | undefined): string | null {
@@ -767,6 +885,7 @@ function rowLabel(table: keyof BackupData, row: Record<string, unknown>): string
   if (table === 'match_stats') return `Estadística del partido ${row.match_id}`
   if (table === 'elo_history') return `Historial ELO · partido ${row.match_id}`
   if (table === 'live_events') return `Acción del partido ${row.match_id}`
+  if (table === 'season_archives') return `Temporada ${row.name}`
   return `Registro ${String(row.id ?? '')}`
 }
 
@@ -833,12 +952,13 @@ export async function synchronizeLocalData(
   if (!activePlan) {
     const response = await fetch(`${apiBase}/backup`,{cache:'no-store',signal:AbortSignal.timeout(10000)})
     if (!response.ok) throw new Error(`El servidor rechazó la lectura de la copia (${response.status})`)
-    const remote = await response.json() as LocalBackup
-    if (!isLocalBackup(remote)) throw new Error('El servidor devolvió una copia con formato inválido')
-    if (!remote.revision) throw new Error('El servidor no admite sincronización segura; actualiza el backend')
-    if (!Array.isArray(remote.data.live_events)) {
+    const rawRemote = await response.json() as LocalBackup
+    if (!isLocalBackup(rawRemote)) throw new Error('El servidor devolvió una copia con formato inválido')
+    if (!rawRemote.revision) throw new Error('El servidor no admite sincronización segura; actualiza el backend')
+    if (!Array.isArray(rawRemote.data.live_events)) {
       throw new Error('Actualiza el backend para sincronizar las cronologías de partidos en directo.')
     }
+    const remote={...rawRemote,data:{...rawRemote.data,season_archives:rawRemote.data.season_archives??[]}}
     const [base,local] = await Promise.all([getSyncBase(),getLocalBackup()])
     activePlan = planBackupMerge(base,local,remote)
   }

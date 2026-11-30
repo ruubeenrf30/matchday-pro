@@ -15,7 +15,6 @@ Desde la raíz del repositorio:
 
 ```bash
 npm install
-npm run seed       # opcional: carga 16 jugadores y la liga de ejemplo
 npm run dev
 ```
 
@@ -23,13 +22,13 @@ npm run dev
 - API: http://localhost:3001/api
 - SQLite: `server/data/matchday.db`
 
-La API crea el esquema al arrancar. La base persiste entre reinicios y no se versiona en Git. `npm run seed` reemplaza los datos locales por los datos de demostración.
+La API crea el esquema al arrancar. La base persiste entre reinicios y no se versiona en Git. La aplicación inicia con todas las colecciones vacías; crea jugadores, equipos y competiciones desde la interfaz.
 
 ## PWA y modo Offline-First
 
 En producción, `npm run build -w client` genera el manifiesto y el service worker. Sirve `client/dist` desde HTTPS (localhost también se considera seguro) para poder instalar la app desde el navegador. La PWA precarga los recursos estáticos y mantiene en IndexedDB los datos de la aplicación: jugadores, competiciones, equipos, partidos, actas, estadísticas, historial ELO y una cola de sincronización.
 
-El cliente intenta inicializar IndexedDB con una copia del servidor; si no está disponible, crea datos de demostración locales. Desde ese momento, las operaciones de gestión y los algoritmos funcionan en el dispositivo sin requerir el backend. Los cambios se guardan primero localmente. La interfaz indica si está en modo local, tiene cambios pendientes o está sincronizada; usa **Sincronizar con servidor** cuando quieras publicar los cambios. Las diferencias entre el dispositivo y el servidor se muestran para elegir qué versión conservar. La sincronización compara una revisión del servidor antes de reemplazar la copia completa, evitando sobrescribir cambios remotos concurrentes.
+El cliente intenta inicializar IndexedDB con una copia del servidor; si no está disponible o está vacía, inicializa colecciones vacías, sin jugadores ni competiciones de muestra. Desde ese momento, las operaciones de gestión y los algoritmos funcionan en el dispositivo sin requerir el backend. Los cambios se guardan primero localmente. La interfaz indica si está en modo local, tiene cambios pendientes o está sincronizada; usa **Sincronizar con servidor** cuando quieras publicar los cambios. Las diferencias entre el dispositivo y el servidor se muestran para elegir qué versión conservar. La sincronización compara una revisión del servidor antes de reemplazar la copia completa, evitando sobrescribir cambios remotos concurrentes.
 
 Los datos locales persisten en el navegador y no se comparten automáticamente entre dispositivos; exporta una copia JSON para trasladarlos o respaldarlos. La cronología y el estado del cronómetro de un partido en directo también se conservan localmente; las acciones de partido se incluyen en la sincronización y en las copias JSON. La comprobación de conexión se realiza contra `GET /api/health`.
 
@@ -42,7 +41,6 @@ npm run dev        # cliente Vite y API Express
 npm run build      # compilación TypeScript del servidor y build del cliente
 npm test           # Vitest: pruebas unitarias, SQLite e integración HTTP
 npm run test:watch # Vitest en modo watch
-npm run seed       # reinicializa datos de demostración
 npm start          # arranca la API compilada
 ```
 
@@ -60,7 +58,6 @@ server/
   src/index.ts           API REST Express, validación Zod y export/import
   src/db.ts              Esquema SQLite y conexión persistente
   src/domain.ts          Calendarios, americano, clasificación y ELO
-  src/seed.ts            Datos ficticios de demostración
   tests/                 Pruebas unitarias e integración con Vitest
 ```
 
@@ -100,10 +97,13 @@ La exportación JSON y las Match Cards usan `@capacitor/filesystem` para crear a
 ## Uso
 
 - **Competiciones:** crea una liga, eliminatoria o americano. Las ligas generan un calendario round-robin y clasificación; los resultados de eliminatoria avanzan al ganador.
+- **Armar Partido:** selecciona jugadores de Fútbol 7 o cuatro de pádel, equilibra los dos bandos por ELO, intercámbialos con un toque y guarda el partido o lánzalo en directo. Los encuentros y equipos se guardan en IndexedDB y entran en la sincronización normal.
+- **Cara a Cara:** compara dos jugadores o dos parejas habituales, tanto cuando comparten equipo como cuando se enfrentan. Resume V/E/D, goles o juegos, y los cruces más recientes.
+- **Temporadas:** archiva el podio de una competición cuando todos sus partidos están finalizados; inicia una nueva temporada clonando la plantilla, conservando el ELO o aplicando el soft reset hacia 100 compatible con la escala actual 1–100. Después genera el calendario desde Competiciones. El historial de temporadas forma parte del backup JSON y de la sincronización offline-first.
 - **Team Balancer:** convoca jugadores, selecciona el número de equipos y genera grupos equilibrados. Se puede ajustar la asignación manualmente antes de confirmar.
-- **Partidos:** registra marcador, detalles de pádel, MVP y estadísticas. Los encuentros finalizados permiten descargar una Match Card o copiarla como imagen cuando el navegador lo soporta.
+- **Partidos:** filtra el historial por deporte, jugador o búsqueda; las estadísticas visibles se recalculan con esos filtros. Registra marcador, detalles de pádel, MVP y estadísticas. En encuentros finalizados, la Match Card permite descargar/compartir el PNG o copiar un resumen listo para WhatsApp con eventos clave y cambios de ELO.
 - **Partido en directo:** desde el calendario abre **Directo** para usar el cronómetro a pantalla completa, controles táctiles por equipo, cronología deshacible, bloqueo de pantalla compatible y avisos acústicos opcionales. Al cerrar el acta se aplica el ELO local y se abre la Match Card.
-- **Jugadores:** abre un perfil para consultar ELO, victorias, racha, mejor socio, bestia negra y evolución disponible.
-- **Copia de seguridad:** descarga un JSON completo. Para restaurar, selecciona un archivo MatchDay Pro v1 de hasta 50 MB, revisa el resumen de tablas y escribe `RESTAURAR`. La API valida el esquema y las relaciones antes de hacer el reemplazo transaccional; un archivo inválido no deja la base parcialmente modificada.
+- **Jugadores:** abre un perfil para consultar ELO, victorias, racha, mejor socio, bestia negra, evolución y las insignias calculadas desde resultados/estadísticas. Las insignias del MVP también se imprimen discretamente en la Match Card.
+- **Copia de seguridad:** descarga un JSON completo. Para restaurar, selecciona un archivo MatchDay Pro v1 de hasta 50 MB; se validan su estructura, escala ELO y referencias antes de mostrar el resumen de tablas. Escribe `RESTAURAR` para confirmar. Una copia inválida no reemplaza los datos locales.
 
 La API de salud se puede comprobar en `GET /api/health`. Para pruebas, el proyecto usa una base SQLite en memoria y no modifica `server/data/matchday.db`.

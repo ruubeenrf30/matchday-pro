@@ -108,5 +108,9 @@ export function initializeDatabase(database: Database.Database = db) {
       FOREIGN KEY(match_id) REFERENCES matches(id) ON DELETE CASCADE,
       FOREIGN KEY(player_id) REFERENCES players(id) ON DELETE SET NULL
     );
+    CREATE TABLE IF NOT EXISTS season_archives (
+      id TEXT PRIMARY KEY,
+      data TEXT NOT NULL
+    );
   `)
 }
